@@ -1,0 +1,34 @@
+{
+  "name": "ReadAloud PDF — Dyslexia-Friendly Reader",
+  "short_name": "ReadAloud PDF",
+  "description": "Private, on-device PDF reader with sentence-by-sentence read aloud, dyslexia-friendly themes, and reading ruler.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#fdf6e7",
+  "theme_color": "#1d5b4c",
+  "categories": ["books", "education", "utilities"],
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ],
+  "file_handlers": [
+    {
+      "action": "./index.html",
+      "accept": {
+        "application/pdf": [".pdf"]
+      }
+    }
+  ]
+}
