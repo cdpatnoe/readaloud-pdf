@@ -1,4 +1,4 @@
-const CACHE_NAME = 'readaloud-pdf-v4';
+const CACHE_NAME = 'readaloud-pdf-v5';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -60,10 +60,12 @@ self.addEventListener('fetch', (event) => {
     url.origin === 'https://cdnjs.cloudflare.com' &&
     url.pathname.startsWith('/ajax/libs/pdf.js/3.11.174/');
   const isTrustedTtsCdn =
-    url.origin === 'https://cdn.jsdelivr.net' &&
-    (url.pathname.includes('vits-web') ||
-      url.pathname.includes('onnxruntime-web') ||
-      url.pathname.includes('piper'));
+    (url.origin === 'https://cdnjs.cloudflare.com' &&
+      url.pathname.startsWith('/ajax/libs/onnxruntime-web/1.18.0/')) ||
+    (url.origin === 'https://cdn.jsdelivr.net' &&
+      (url.pathname.includes('vits-web') ||
+        url.pathname.includes('onnxruntime-web') ||
+        url.pathname.includes('piper')));
 
   if (!isSameOrigin && !isTrustedPdfCdn && !isTrustedTtsCdn) return;
 

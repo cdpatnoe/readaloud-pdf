@@ -1374,14 +1374,18 @@
 
       await bgAudio.play();
       updateMediaSession();
-    } catch (_) {
+    } catch (err) {
       hideStatus();
       updateVoiceDownloadUI(false);
       if (mySession !== speakSessionId) return;
       stopSpeech();
+      const reason =
+        err && typeof err.message === 'string' && err.message.trim()
+          ? ` (${err.message.trim().slice(0, 120)})`
+          : '';
       showError(
-        'Offline AI voice unavailable',
-        'Connect to the internet once to download the offline voice, or switch to Device (Screen On) mode.'
+        'Offline AI voice error',
+        `Could not synthesize audio${reason}. Try reloading once while online so the voice engine caches, or switch to Device (Screen On) mode.`
       );
     }
   }
