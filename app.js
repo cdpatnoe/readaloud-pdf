@@ -20,19 +20,24 @@
   const ALLOWED_SPACINGS = new Set(['standard', 'relaxed', 'wide']);
   const ALLOWED_ENGINES = new Set(['device', 'neural']);
   const ALLOWED_NEURAL_VOICES = new Set([
-    'en_US-kusal-medium',
-    'en_US-ryan-low',
-    'en_US-lessac-medium',
-    'en_US-hfc_female-medium',
-    'en_US-hfc_male-medium',
-    'en_US-amy-low',
+    'en_IN-spicor-medium',
     'en_GB-cori-medium',
     'en_GB-southern_english_female-low',
     'en_GB-northern_english_male-medium',
     'en_GB-alba-medium',
     'en_GB-alan-low',
-    'en_GB-jenny_dioco-medium'
+    'en_GB-jenny_dioco-medium',
+    'en_US-ryan-low',
+    'en_US-lessac-medium',
+    'en_US-hfc_female-medium',
+    'en_US-hfc_male-medium',
+    'en_US-amy-low',
+    'en_US-kusal-medium'
   ]);
+  const CUSTOM_PIPER_VOICES = {
+    'en_IN-spicor-medium':
+      '../../../../navgurukul-ai-labs/text-to-speech-en-IN-piper/resolve/main/en_IN-dataset=spicor-english-base=ljspeech-epochs=1089.onnx'
+  };
   const VITS_WEB_ESM_URL = 'https://cdn.jsdelivr.net/npm/@diffusionstudio/vits-web@1.0.3/+esm';
   const THEME_COLORS = {
     cream: '#1d5b4c',
@@ -107,7 +112,7 @@
   let vitsModulePromise = null;
   let neuralPredictChain = Promise.resolve();
   const neuralBlobCache = new Map();
-  const MAX_NEURAL_CACHE = 6;
+  const MAX_NEURAL_CACHE = 8;
   let isDownloadingVoice = false;
 
   // DOM references
@@ -1187,10 +1192,21 @@
 
   function loadVitsModule() {
     if (!vitsModulePromise) {
-      vitsModulePromise = import(VITS_WEB_ESM_URL).catch((err) => {
-        vitsModulePromise = null;
-        throw err;
-      });
+      vitsModulePromise = import(VITS_WEB_ESM_URL)
+        .then((mod) => {
+          if (mod && mod.PATH_MAP && typeof mod.PATH_MAP === 'object') {
+            for (const [id, relPath] of Object.entries(CUSTOM_PIPER_VOICES)) {
+              if (!mod.PATH_MAP[id]) {
+                mod.PATH_MAP[id] = relPath;
+              }
+            }
+          }
+          return mod;
+        })
+        .catch((err) => {
+          vitsModulePromise = null;
+          throw err;
+        });
     }
     return vitsModulePromise;
   }
@@ -1261,6 +1277,96 @@
     }
   }
 
+  // Trim excessive leading/trailing silence from Piper 16-bit PCM WAV blobs
+  // to eliminate long pauses after periods between sentences.
+  async function trimWavSilence(wavBlob) {
+    try {
+      const buf = await wavBlob.arrayBuffer();
+      if (buf.byteLength <= 44) return wavBlob;
+      const view = new DataView(buf);
+
+      // Verify RIFF/WAVE header
+      const riff = String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
+      const wave = String.fromCharCode(view.getUint8(8), view.getUint8(9), view.getUint8(10), view.getUint8(11));
+      if (riff !== 'RIFF' || wave !== 'WAVE') return wavBlob;
+
+      const audioFormat = view.getUint16(20, true);
+      const numChannels = view.getUint16(22, true);
+      const sampleRate = view.getUint32(24, true);
+      const bitsPerSample = view.getUint16(34, true);
+      if (audioFormat !== 1 || numChannels !== 1 || bitsPerSample !== 16 || sampleRate < 8000) {
+        return wavBlob;
+      }
+
+      // Locate 'data' chunk safely
+      let offset = 12;
+      let dataOffset = -1;
+      let dataSize = 0;
+      while (offset + 8 <= buf.byteLength) {
+        const chunkId = String.fromCharCode(
+          view.getUint8(offset),
+          view.getUint8(offset + 1),
+          view.getUint8(offset + 2),
+          view.getUint8(offset + 3)
+        );
+        const chunkSize = view.getUint32(offset + 4, true);
+        if (chunkId === 'data') {
+          dataOffset = offset + 8;
+          dataSize = Math.min(chunkSize, buf.byteLength - dataOffset);
+          break;
+        }
+        offset += 8 + chunkSize + (chunkSize % 2);
+      }
+      if (dataOffset < 0 || dataSize < 4) return wavBlob;
+
+      const numSamples = Math.floor(dataSize / 2);
+      const samples = new Int16Array(buf, dataOffset, numSamples);
+      const threshold = 240; // ~-42 dBFS
+
+      let first = 0;
+      while (first < numSamples && Math.abs(samples[first]) < threshold) first++;
+      if (first >= numSamples) return wavBlob;
+
+      let last = numSamples - 1;
+      while (last > first && Math.abs(samples[last]) < threshold) last--;
+
+      // Keep a short, natural breath (~35ms lead, ~130ms tail)
+      const leadPad = Math.round(sampleRate * 0.035);
+      const tailPad = Math.round(sampleRate * 0.13);
+      const startSample = Math.max(0, first - leadPad);
+      const endSample = Math.min(numSamples, last + 1 + tailPad);
+      const trimmedCount = endSample - startSample;
+      if (trimmedCount <= 0 || trimmedCount >= numSamples - Math.round(sampleRate * 0.05)) {
+        return wavBlob;
+      }
+
+      const trimmedBytes = trimmedCount * 2;
+      const outBuf = new ArrayBuffer(44 + trimmedBytes);
+      const outView = new DataView(outBuf);
+      const writeStr = (off, str) => {
+        for (let i = 0; i < str.length; i++) outView.setUint8(off + i, str.charCodeAt(i));
+      };
+      writeStr(0, 'RIFF');
+      outView.setUint32(4, 36 + trimmedBytes, true);
+      writeStr(8, 'WAVE');
+      writeStr(12, 'fmt ');
+      outView.setUint32(16, 16, true);
+      outView.setUint16(20, 1, true);
+      outView.setUint16(22, 1, true);
+      outView.setUint32(24, sampleRate, true);
+      outView.setUint32(28, sampleRate * 2, true);
+      outView.setUint16(32, 2, true);
+      outView.setUint16(34, 16, true);
+      writeStr(36, 'data');
+      outView.setUint32(40, trimmedBytes, true);
+      new Int16Array(outBuf, 44, trimmedCount).set(samples.subarray(startSample, endSample));
+
+      return new Blob([outBuf], { type: 'audio/wav' });
+    } catch (_) {
+      return wavBlob;
+    }
+  }
+
   function synthesizeNeuralSentence(text, voiceId, showProgress) {
     const cleanText = String(text || '').trim();
     const key = getNeuralCacheKey(voiceId, cleanText);
@@ -1273,7 +1379,7 @@
         return neuralBlobCache.get(key);
       }
       const tts = await loadVitsModule();
-      const wavBlob = await tts.predict(
+      const rawWavBlob = await tts.predict(
         { text: cleanText, voiceId },
         (progress) => {
           if (showProgress && progress && progress.total > 0) {
@@ -1283,6 +1389,7 @@
           }
         }
       );
+      const wavBlob = await trimWavSilence(rawWavBlob);
       if (showProgress) {
         hideStatus();
         updateVoiceDownloadUI(false);
@@ -1313,17 +1420,14 @@
   }
 
   function prefetchAhead(pageIdx, sentIdx, voiceId) {
-    const next1 = getNextSentenceCoords(pageIdx, sentIdx);
-    if (!next1) return;
-    const text1 = pagesData[next1.pageIdx]?.sentences?.[next1.sentIdx];
-    if (text1) {
-      synthesizeNeuralSentence(text1, voiceId, false).catch(() => {});
-    }
-    const next2 = getNextSentenceCoords(next1.pageIdx, next1.sentIdx);
-    if (!next2) return;
-    const text2 = pagesData[next2.pageIdx]?.sentences?.[next2.sentIdx];
-    if (text2) {
-      synthesizeNeuralSentence(text2, voiceId, false).catch(() => {});
+    let cursor = { pageIdx, sentIdx };
+    for (let step = 0; step < 3; step++) {
+      cursor = getNextSentenceCoords(cursor.pageIdx, cursor.sentIdx);
+      if (!cursor) return;
+      const text = pagesData[cursor.pageIdx]?.sentences?.[cursor.sentIdx];
+      if (text) {
+        synthesizeNeuralSentence(text, voiceId, false).catch(() => {});
+      }
     }
   }
 
