@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="ReadAloud PDF icon">
-  <rect width="512" height="512" rx="112" fill="#1d5b4c"/>
-  <path d="M256 148v224m0-224c-30-16-66-24-104-24-28 0-54 5-76 16v224c22-11 48-16 76-16 38 0 74 8 104 24m0-224c30-16 66-24 104-24 28 0 54 5 76 16v224c-22-11-48-16-76-16-38 0-74 8-104 24" fill="none" stroke="#fdf6e7" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="388" cy="368" r="76" fill="#ffe58f"/>
-  <path d="M366 334v68l56-34z" fill="#1d5b4c"/>
-</svg>
