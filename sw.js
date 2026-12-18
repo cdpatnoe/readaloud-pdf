@@ -1,4 +1,4 @@
-const CACHE_NAME = 'readaloud-pdf-v3';
+const CACHE_NAME = 'readaloud-pdf-v4';
 
 const APP_SHELL_ASSETS = [
   './',

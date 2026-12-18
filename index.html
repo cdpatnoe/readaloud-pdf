@@ -250,11 +250,24 @@
           </div>
           <div class="neural-voice-row">
             <select id="neuralVoiceSelect" class="select-input">
-              <option value="en_US-ryan-low">Ryan (US Male · Fast ~18 MB)</option>
-              <option value="en_US-lessac-medium">Lessac (US Female · Natural)</option>
-              <option value="en_US-hfc_female-medium">HFC Female (US · Warm)</option>
-              <option value="en_GB-alba-medium">Alba (UK Female · Crisp)</option>
-              <option value="en_GB-northern_english_male-medium">Northern Male (UK)</option>
+              <optgroup label="Indian / South Asian English">
+                <option value="en_US-kusal-medium">Kusal (Indian English · Male)</option>
+              </optgroup>
+              <optgroup label="US English">
+                <option value="en_US-ryan-low">Ryan (US Male · Fast ~18 MB)</option>
+                <option value="en_US-lessac-medium">Lessac (US Female · Natural)</option>
+                <option value="en_US-hfc_female-medium">HFC Female (US · Warm)</option>
+                <option value="en_US-hfc_male-medium">HFC Male (US)</option>
+                <option value="en_US-amy-low">Amy (US Female · Fast)</option>
+              </optgroup>
+              <optgroup label="UK, Scottish &amp; Irish English">
+                <option value="en_GB-cori-medium">Cori (British Female)</option>
+                <option value="en_GB-southern_english_female-low">Southern English Female (UK · Fast)</option>
+                <option value="en_GB-northern_english_male-medium">Northern English Male (UK)</option>
+                <option value="en_GB-alba-medium">Alba (Scottish Female)</option>
+                <option value="en_GB-alan-low">Alan (Scottish Male · Fast)</option>
+                <option value="en_GB-jenny_dioco-medium">Jenny (Irish Female)</option>
+              </optgroup>
             </select>
             <button id="downloadVoiceBtn" type="button" class="btn">Download</button>
           </div>

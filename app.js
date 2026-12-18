@@ -20,11 +20,18 @@
   const ALLOWED_SPACINGS = new Set(['standard', 'relaxed', 'wide']);
   const ALLOWED_ENGINES = new Set(['device', 'neural']);
   const ALLOWED_NEURAL_VOICES = new Set([
+    'en_US-kusal-medium',
     'en_US-ryan-low',
     'en_US-lessac-medium',
     'en_US-hfc_female-medium',
+    'en_US-hfc_male-medium',
+    'en_US-amy-low',
+    'en_GB-cori-medium',
+    'en_GB-southern_english_female-low',
+    'en_GB-northern_english_male-medium',
     'en_GB-alba-medium',
-    'en_GB-northern_english_male-medium'
+    'en_GB-alan-low',
+    'en_GB-jenny_dioco-medium'
   ]);
   const VITS_WEB_ESM_URL = 'https://cdn.jsdelivr.net/npm/@diffusionstudio/vits-web@1.0.3/+esm';
   const THEME_COLORS = {
