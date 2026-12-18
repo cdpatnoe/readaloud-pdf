@@ -7,8 +7,8 @@
   <meta name="description" content="Private, on-device PDF reader with sentence-by-sentence read aloud, dyslexia-friendly themes, and touch reading ruler.">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <!-- Strict CSP: no inline scripts or styles, only self and pinned PDF.js CDN -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/; worker-src 'self' blob: https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/; style-src 'self'; img-src 'self' data:; connect-src 'self' https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/; object-src 'none'; base-uri 'self'; form-action 'self';">
+  <!-- Strict CSP: no inline scripts or styles; wasm-unsafe-eval for on-device Piper ONNX TTS; blob: for local WAV audio -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/ https://cdn.jsdelivr.net; worker-src 'self' blob: https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/ https://cdn.jsdelivr.net; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' blob: https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/ https://cdn.jsdelivr.net https://huggingface.co https://*.hf.co; object-src 'none'; base-uri 'self'; form-action 'self';">
   <title>ReadAloud PDF — Dyslexia-Friendly Reader</title>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
@@ -224,14 +224,46 @@
       <div id="progressBar" class="progress-fill"></div>
     </div>
 
-    <!-- Expandable Audio Settings Drawer (Speed & Voice) -->
+    <!-- Expandable Audio Settings Drawer (Engine, Voice & Speed) -->
     <div id="audioDrawer" class="audio-drawer hidden">
       <div class="audio-drawer-inner">
         <div>
-          <label for="voiceSelect" class="control-label">Voice</label>
+          <p class="control-label">Voice Engine</p>
+          <div class="segmented-control" role="group" aria-label="Voice engine mode">
+            <button id="engineDeviceBtn" type="button" data-engine-choice="device" class="segmented-btn" aria-pressed="true">Device (Screen On)</button>
+            <button id="engineNeuralBtn" type="button" data-engine-choice="neural" class="segmented-btn" aria-pressed="false">Offline AI (Screen Off)</button>
+          </div>
+          <p id="engineHint" class="muted-note engine-hint">Uses your phone's built-in voice. Switch to Offline AI to keep reading with the screen locked.</p>
+        </div>
+
+        <div id="deviceVoiceSection">
+          <label for="voiceSelect" class="control-label">Device Voice</label>
           <select id="voiceSelect" class="select-input">
             <option value="">Loading device voices…</option>
           </select>
+        </div>
+
+        <div id="neuralVoiceSection" class="hidden">
+          <div class="control-row">
+            <label for="neuralVoiceSelect" class="control-label no-margin">Offline AI Voice (Background)</label>
+            <span id="neuralVoiceStatus" class="muted-note">Downloads once (~20–60 MB)</span>
+          </div>
+          <div class="neural-voice-row">
+            <select id="neuralVoiceSelect" class="select-input">
+              <option value="en_US-ryan-low">Ryan (US Male · Fast ~18 MB)</option>
+              <option value="en_US-lessac-medium">Lessac (US Female · Natural)</option>
+              <option value="en_US-hfc_female-medium">HFC Female (US · Warm)</option>
+              <option value="en_GB-alba-medium">Alba (UK Female · Crisp)</option>
+              <option value="en_GB-northern_english_male-medium">Northern Male (UK)</option>
+            </select>
+            <button id="downloadVoiceBtn" type="button" class="btn">Download</button>
+          </div>
+          <div id="voiceDownloadProgressWrap" class="download-progress-wrap hidden" role="status" aria-live="polite">
+            <div class="library-progress-track" aria-hidden="true">
+              <div id="voiceDownloadBar" class="library-progress-fill"></div>
+            </div>
+            <span id="voiceDownloadLabel" class="muted-note">Downloading…</span>
+          </div>
         </div>
 
         <div>

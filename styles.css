@@ -1181,6 +1181,58 @@ body.ruler-on .reading-ruler-bar {
   border-top: 1px solid var(--border-color);
 }
 
+/* Voice Engine Segmented Control & Offline AI Controls */
+.segmented-control {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-bar);
+}
+
+.segmented-btn {
+  min-height: 36px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.segmented-btn[aria-pressed="true"] {
+  background-color: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.engine-hint {
+  margin-top: 6px;
+}
+
+.neural-voice-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.neural-voice-row .select-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.download-progress-wrap {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

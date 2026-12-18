@@ -1,4 +1,4 @@
-const CACHE_NAME = 'readaloud-pdf-v2';
+const CACHE_NAME = 'readaloud-pdf-v3';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -59,8 +59,13 @@ self.addEventListener('fetch', (event) => {
   const isTrustedPdfCdn =
     url.origin === 'https://cdnjs.cloudflare.com' &&
     url.pathname.startsWith('/ajax/libs/pdf.js/3.11.174/');
+  const isTrustedTtsCdn =
+    url.origin === 'https://cdn.jsdelivr.net' &&
+    (url.pathname.includes('vits-web') ||
+      url.pathname.includes('onnxruntime-web') ||
+      url.pathname.includes('piper'));
 
-  if (!isSameOrigin && !isTrustedPdfCdn) return;
+  if (!isSameOrigin && !isTrustedPdfCdn && !isTrustedTtsCdn) return;
 
   // Cache-first for app shell and pinned PDF.js assets, updating cache in background for same-origin
   event.respondWith(

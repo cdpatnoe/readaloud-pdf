@@ -18,6 +18,15 @@
   const ALLOWED_THEMES = new Set(['cream', 'yellow', 'mint', 'light', 'dark']);
   const ALLOWED_FONTS = new Set(['system', 'verdana', 'arial', 'mono']);
   const ALLOWED_SPACINGS = new Set(['standard', 'relaxed', 'wide']);
+  const ALLOWED_ENGINES = new Set(['device', 'neural']);
+  const ALLOWED_NEURAL_VOICES = new Set([
+    'en_US-ryan-low',
+    'en_US-lessac-medium',
+    'en_US-hfc_female-medium',
+    'en_GB-alba-medium',
+    'en_GB-northern_english_male-medium'
+  ]);
+  const VITS_WEB_ESM_URL = 'https://cdn.jsdelivr.net/npm/@diffusionstudio/vits-web@1.0.3/+esm';
   const THEME_COLORS = {
     cream: '#1d5b4c',
     yellow: '#1d5b4c',
@@ -44,7 +53,9 @@
   };
 
   const DEFAULT_SETTINGS = {
-    schemaVersion: 2,
+    schemaVersion: 3,
+    ttsEngine: 'device',
+    neuralVoiceId: 'en_US-ryan-low',
     voiceName: '',
     rate: 1.0,
     theme: 'cream',
@@ -78,6 +89,19 @@
   let saveProgressTimer = null;
   let wakeLockSentinel = null;
   let deferredInstallPrompt = null;
+
+  // Background Neural TTS (<audio>) engine state
+  const bgAudio = new Audio();
+  bgAudio.preload = 'auto';
+  bgAudio.preservesPitch = true;
+  bgAudio.webkitPreservesPitch = true;
+  let currentAudioBlobUrl = null;
+  let bgAudioUnlocked = false;
+  let vitsModulePromise = null;
+  let neuralPredictChain = Promise.resolve();
+  const neuralBlobCache = new Map();
+  const MAX_NEURAL_CACHE = 6;
+  let isDownloadingVoice = false;
 
   // DOM references
   const els = {
@@ -121,6 +145,17 @@
     audioDrawer: document.getElementById('audioDrawer'),
     audioDrawerBtn: document.getElementById('audioDrawerBtn'),
     speedPillLabel: document.getElementById('speedPillLabel'),
+    engineDeviceBtn: document.getElementById('engineDeviceBtn'),
+    engineNeuralBtn: document.getElementById('engineNeuralBtn'),
+    engineHint: document.getElementById('engineHint'),
+    deviceVoiceSection: document.getElementById('deviceVoiceSection'),
+    neuralVoiceSection: document.getElementById('neuralVoiceSection'),
+    neuralVoiceSelect: document.getElementById('neuralVoiceSelect'),
+    neuralVoiceStatus: document.getElementById('neuralVoiceStatus'),
+    downloadVoiceBtn: document.getElementById('downloadVoiceBtn'),
+    voiceDownloadProgressWrap: document.getElementById('voiceDownloadProgressWrap'),
+    voiceDownloadBar: document.getElementById('voiceDownloadBar'),
+    voiceDownloadLabel: document.getElementById('voiceDownloadLabel'),
     voiceSelect: document.getElementById('voiceSelect'),
     prevSentBtn: document.getElementById('prevSentBtn'),
     playPauseBtn: document.getElementById('playPauseBtn'),
@@ -251,6 +286,10 @@
       : (raw.fontFamily === 'inter' ? 'system' : DEFAULT_SETTINGS.fontFamily);
     return {
       schemaVersion: DEFAULT_SETTINGS.schemaVersion,
+      ttsEngine: ALLOWED_ENGINES.has(raw.ttsEngine) ? raw.ttsEngine : DEFAULT_SETTINGS.ttsEngine,
+      neuralVoiceId: ALLOWED_NEURAL_VOICES.has(raw.neuralVoiceId)
+        ? raw.neuralVoiceId
+        : DEFAULT_SETTINGS.neuralVoiceId,
       voiceName: typeof raw.voiceName === 'string' ? raw.voiceName.slice(0, 160) : '',
       rate: Math.round(Math.min(2.0, Math.max(0.5, Number(raw.rate) || 1.0)) * 20) / 20,
       theme: ALLOWED_THEMES.has(raw.theme) ? raw.theme : DEFAULT_SETTINGS.theme,
@@ -831,6 +870,16 @@
     els.speedValue.textContent = rateLabel;
     els.speedPillLabel.textContent = rateLabel;
 
+    const isNeural = settings.ttsEngine === 'neural';
+    els.engineDeviceBtn.setAttribute('aria-pressed', String(!isNeural));
+    els.engineNeuralBtn.setAttribute('aria-pressed', String(isNeural));
+    els.deviceVoiceSection.classList.toggle('hidden', isNeural);
+    els.neuralVoiceSection.classList.toggle('hidden', !isNeural);
+    els.neuralVoiceSelect.value = settings.neuralVoiceId;
+    els.engineHint.textContent = isNeural
+      ? 'Plays real audio offline so reading continues when your screen is powered off, with lock-screen controls.'
+      : "Uses your phone's built-in voice. Switch to Offline AI to keep reading with the screen locked.";
+
     document.querySelectorAll('[data-speed-preset]').forEach((btn) => {
       const val = parseFloat(btn.getAttribute('data-speed-preset'));
       const isSelected = Math.abs(val - settings.rate) < 0.01;
@@ -1065,6 +1114,271 @@
     updateMediaSession();
   }
 
+  // --- Background Neural TTS Engine (Piper/VITS -> <audio> for Screen-Off Playback) ---
+  function createSilentWavBlob() {
+    // 44-byte WAV header + 1600 zero samples (~0.08s silence at 22050 Hz, 16-bit mono)
+    const numSamples = 1600;
+    const buffer = new ArrayBuffer(44 + numSamples * 2);
+    const view = new DataView(buffer);
+    const writeStr = (off, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + numSamples * 2, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 22050, true);
+    view.setUint32(28, 22050 * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, numSamples * 2, true);
+    return new Blob([buffer], { type: 'audio/wav' });
+  }
+
+  function unlockBgAudioElement() {
+    if (bgAudioUnlocked) return;
+    try {
+      const silentUrl = URL.createObjectURL(createSilentWavBlob());
+      bgAudio.src = silentUrl;
+      bgAudio.muted = true;
+      const p = bgAudio.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          bgAudio.pause();
+          bgAudio.muted = false;
+          bgAudioUnlocked = true;
+          URL.revokeObjectURL(silentUrl);
+        }).catch(() => {
+          bgAudio.muted = false;
+          URL.revokeObjectURL(silentUrl);
+        });
+      }
+    } catch (_) {}
+  }
+
+  function revokeCurrentAudioBlobUrl() {
+    if (currentAudioBlobUrl) {
+      URL.revokeObjectURL(currentAudioBlobUrl);
+      currentAudioBlobUrl = null;
+    }
+  }
+
+  function stopBgAudio() {
+    bgAudio.onended = null;
+    bgAudio.onerror = null;
+    try {
+      bgAudio.pause();
+      bgAudio.removeAttribute('src');
+      bgAudio.load();
+    } catch (_) {}
+    revokeCurrentAudioBlobUrl();
+  }
+
+  function loadVitsModule() {
+    if (!vitsModulePromise) {
+      vitsModulePromise = import(VITS_WEB_ESM_URL).catch((err) => {
+        vitsModulePromise = null;
+        throw err;
+      });
+    }
+    return vitsModulePromise;
+  }
+
+  async function refreshNeuralVoiceStatus() {
+    if (settings.ttsEngine !== 'neural') return;
+    try {
+      const tts = await loadVitsModule();
+      const stored = typeof tts.stored === 'function' ? await tts.stored() : [];
+      const isCached = Array.isArray(stored) && stored.includes(settings.neuralVoiceId);
+      els.neuralVoiceStatus.textContent = isCached ? 'Ready offline' : 'Downloads once (~20–60 MB)';
+      els.downloadVoiceBtn.textContent = isCached ? 'Ready' : 'Download';
+      els.downloadVoiceBtn.disabled = isCached || isDownloadingVoice;
+    } catch (_) {
+      els.neuralVoiceStatus.textContent = 'Connect once to download';
+      els.downloadVoiceBtn.textContent = 'Download';
+      els.downloadVoiceBtn.disabled = isDownloadingVoice;
+    }
+  }
+
+  function updateVoiceDownloadUI(visible, pct = 0, label = '') {
+    els.voiceDownloadProgressWrap.classList.toggle('hidden', !visible);
+    if (visible) {
+      els.voiceDownloadBar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+      els.voiceDownloadLabel.textContent = label;
+    }
+  }
+
+  async function downloadSelectedNeuralVoice() {
+    if (isDownloadingVoice) return;
+    isDownloadingVoice = true;
+    els.downloadVoiceBtn.disabled = true;
+    updateVoiceDownloadUI(true, 5, 'Loading Offline AI engine…');
+    try {
+      const tts = await loadVitsModule();
+      await tts.download(settings.neuralVoiceId, (progress) => {
+        if (progress && progress.total > 0) {
+          const pct = Math.round((progress.loaded * 100) / progress.total);
+          updateVoiceDownloadUI(true, pct, `Downloading voice… ${pct}%`);
+        }
+      });
+      updateVoiceDownloadUI(false);
+      showToast('Offline AI voice ready for screen-off reading!');
+    } catch (_) {
+      updateVoiceDownloadUI(false);
+      showError(
+        'Could not download Offline AI voice',
+        'Check your internet connection and try again, or switch to Device (Screen On) mode.'
+      );
+    } finally {
+      isDownloadingVoice = false;
+      refreshNeuralVoiceStatus();
+    }
+  }
+
+  function getNeuralCacheKey(voiceId, text) {
+    return `${voiceId}::${text}`;
+  }
+
+  function putNeuralCache(key, blob) {
+    if (neuralBlobCache.has(key)) {
+      neuralBlobCache.delete(key);
+    }
+    neuralBlobCache.set(key, blob);
+    while (neuralBlobCache.size > MAX_NEURAL_CACHE) {
+      const oldestKey = neuralBlobCache.keys().next().value;
+      neuralBlobCache.delete(oldestKey);
+    }
+  }
+
+  function synthesizeNeuralSentence(text, voiceId, showProgress) {
+    const cleanText = String(text || '').trim();
+    const key = getNeuralCacheKey(voiceId, cleanText);
+    if (neuralBlobCache.has(key)) {
+      return Promise.resolve(neuralBlobCache.get(key));
+    }
+
+    const task = neuralPredictChain.then(async () => {
+      if (neuralBlobCache.has(key)) {
+        return neuralBlobCache.get(key);
+      }
+      const tts = await loadVitsModule();
+      const wavBlob = await tts.predict(
+        { text: cleanText, voiceId },
+        (progress) => {
+          if (showProgress && progress && progress.total > 0) {
+            const pct = Math.round((progress.loaded * 100) / progress.total);
+            showStatus(`Downloading offline voice… ${pct}%`);
+            updateVoiceDownloadUI(true, pct, `Downloading voice… ${pct}%`);
+          }
+        }
+      );
+      if (showProgress) {
+        hideStatus();
+        updateVoiceDownloadUI(false);
+        refreshNeuralVoiceStatus();
+      }
+      putNeuralCache(key, wavBlob);
+      return wavBlob;
+    });
+
+    // Keep chain alive even if one synthesis fails
+    neuralPredictChain = task.catch(() => undefined);
+    return task;
+  }
+
+  function getNextSentenceCoords(pageIdx, sentIdx) {
+    const page = pagesData[pageIdx];
+    if (!page) return null;
+    if (sentIdx + 1 < page.sentences.length) {
+      return { pageIdx, sentIdx: sentIdx + 1 };
+    }
+    if (settings.autoNextPage && pageIdx + 1 < pagesData.length) {
+      const nextPage = pagesData[pageIdx + 1];
+      if (nextPage && nextPage.sentences.length > 0) {
+        return { pageIdx: pageIdx + 1, sentIdx: 0 };
+      }
+    }
+    return null;
+  }
+
+  function prefetchAhead(pageIdx, sentIdx, voiceId) {
+    const next1 = getNextSentenceCoords(pageIdx, sentIdx);
+    if (!next1) return;
+    const text1 = pagesData[next1.pageIdx]?.sentences?.[next1.sentIdx];
+    if (text1) {
+      synthesizeNeuralSentence(text1, voiceId, false).catch(() => {});
+    }
+    const next2 = getNextSentenceCoords(next1.pageIdx, next1.sentIdx);
+    if (!next2) return;
+    const text2 = pagesData[next2.pageIdx]?.sentences?.[next2.sentIdx];
+    if (text2) {
+      synthesizeNeuralSentence(text2, voiceId, false).catch(() => {});
+    }
+  }
+
+  async function speakCurrentSentenceNeural(mySession) {
+    const page = pagesData[currentPageIndex];
+    const text = page.sentences[currentSentenceIndex];
+    const voiceId = settings.neuralVoiceId;
+    const cacheKey = getNeuralCacheKey(voiceId, text.trim());
+    const wasCached = neuralBlobCache.has(cacheKey);
+
+    if (!wasCached) {
+      showStatus('Preparing offline AI voice…');
+    }
+
+    try {
+      const wavBlob = await synthesizeNeuralSentence(text, voiceId, !wasCached);
+      if (mySession !== speakSessionId || !isPlaying || isPaused) {
+        hideStatus();
+        return;
+      }
+      hideStatus();
+
+      revokeCurrentAudioBlobUrl();
+      currentAudioBlobUrl = URL.createObjectURL(wavBlob);
+      bgAudio.muted = false;
+      bgAudio.src = currentAudioBlobUrl;
+      bgAudio.preservesPitch = true;
+      bgAudio.webkitPreservesPitch = true;
+      bgAudio.playbackRate = settings.rate;
+
+      bgAudio.onended = () => {
+        if (mySession !== speakSessionId) return;
+        currentSentenceIndex++;
+        highlightActiveSentence(true);
+        if (isPlaying && !isPaused) {
+          speakCurrentSentence();
+        }
+      };
+
+      bgAudio.onerror = () => {
+        if (mySession !== speakSessionId) return;
+        stopSpeech();
+        showToast('Audio playback error. Tap Read to try again.');
+      };
+
+      // Pre-generate the next 2 sentences while this one plays so screen-off transitions are gapless
+      prefetchAhead(currentPageIndex, currentSentenceIndex, voiceId);
+
+      await bgAudio.play();
+      updateMediaSession();
+    } catch (_) {
+      hideStatus();
+      updateVoiceDownloadUI(false);
+      if (mySession !== speakSessionId) return;
+      stopSpeech();
+      showError(
+        'Offline AI voice unavailable',
+        'Connect to the internet once to download the offline voice, or switch to Device (Screen On) mode.'
+      );
+    }
+  }
+
   // --- Android-Reliable Speech Synthesis Engine ---
   function cancelSynthSafely() {
     clearTimeout(speakDelayTimer);
@@ -1078,6 +1392,8 @@
   function stopSpeech() {
     speakSessionId++;
     cancelSynthSafely();
+    stopBgAudio();
+    hideStatus();
     isPlaying = false;
     isPaused = false;
     releaseWakeLock();
@@ -1126,14 +1442,6 @@
   }
 
   function speakCurrentSentence() {
-    if (!synth) {
-      showError(
-        'Speech not available',
-        'This browser does not support built-in text-to-speech. Try Chrome on Android, Edge, or Safari.'
-      );
-      return;
-    }
-
     const page = pagesData[currentPageIndex];
     if (!page || page.sentences.length === 0) {
       stopSpeech();
@@ -1155,8 +1463,30 @@
       return;
     }
 
+    if (settings.ttsEngine === 'neural') {
+      const mySession = ++speakSessionId;
+      cancelSynthSafely();
+      stopBgAudio();
+      isPlaying = true;
+      isPaused = false;
+      highlightActiveSentence(true);
+      updatePlayButtonUI();
+      acquireWakeLock();
+      speakCurrentSentenceNeural(mySession);
+      return;
+    }
+
+    if (!synth) {
+      showError(
+        'Speech not available',
+        'This browser does not support built-in text-to-speech. Try switching to Offline AI (Screen Off) mode in the audio drawer.'
+      );
+      return;
+    }
+
     const mySession = ++speakSessionId;
     cancelSynthSafely();
+    stopBgAudio();
 
     isPlaying = true;
     isPaused = false;
@@ -1173,6 +1503,31 @@
   }
 
   function togglePlayPause() {
+    if (settings.ttsEngine === 'neural') {
+      unlockBgAudioElement();
+      if (!isPlaying) {
+        speakCurrentSentence();
+        return;
+      }
+      if (!isPaused) {
+        isPaused = true;
+        try { bgAudio.pause(); } catch (_) {}
+        releaseWakeLock();
+        updatePlayButtonUI();
+      } else {
+        isPaused = false;
+        acquireWakeLock();
+        updatePlayButtonUI();
+        if (bgAudio.src) {
+          bgAudio.playbackRate = settings.rate;
+          bgAudio.play().catch(() => speakCurrentSentence());
+        } else {
+          speakCurrentSentence();
+        }
+      }
+      return;
+    }
+
     if (!isPlaying) {
       speakCurrentSentence();
       return;
@@ -1193,6 +1548,9 @@
   function jumpToSentence(idx, autoPlay) {
     const page = pagesData[currentPageIndex];
     if (!page || page.sentences.length === 0) return;
+    if (settings.ttsEngine === 'neural' && (autoPlay || (isPlaying && !isPaused))) {
+      unlockBgAudioElement();
+    }
     currentSentenceIndex = Math.max(0, Math.min(page.sentences.length - 1, idx));
     highlightActiveSentence(true);
     if (autoPlay || (isPlaying && !isPaused)) {
@@ -1222,7 +1580,11 @@
     updateReadingMeta();
     if (persist) saveSettings();
     if (isPlaying && !isPaused) {
-      speakCurrentSentence();
+      if (settings.ttsEngine === 'neural') {
+        bgAudio.playbackRate = settings.rate;
+      } else {
+        speakCurrentSentence();
+      }
     }
   }
 
@@ -1485,7 +1847,41 @@
   els.audioDrawerBtn.addEventListener('click', () => {
     const isHidden = els.audioDrawer.classList.toggle('hidden');
     els.audioDrawerBtn.setAttribute('aria-expanded', String(!isHidden));
+    if (!isHidden && settings.ttsEngine === 'neural') {
+      refreshNeuralVoiceStatus();
+    }
   });
+
+  // Voice Engine Mode Switch (Device vs Offline AI)
+  function switchTtsEngine(engine) {
+    if (!ALLOWED_ENGINES.has(engine) || settings.ttsEngine === engine) return;
+    const wasPlaying = isPlaying && !isPaused;
+    stopSpeech();
+    settings.ttsEngine = engine;
+    applySettingsToUI();
+    saveSettings();
+    if (engine === 'neural') {
+      refreshNeuralVoiceStatus();
+    }
+    if (wasPlaying) {
+      if (engine === 'neural') unlockBgAudioElement();
+      speakCurrentSentence();
+    }
+  }
+  els.engineDeviceBtn.addEventListener('click', () => switchTtsEngine('device'));
+  els.engineNeuralBtn.addEventListener('click', () => switchTtsEngine('neural'));
+
+  els.neuralVoiceSelect.addEventListener('change', () => {
+    if (!ALLOWED_NEURAL_VOICES.has(els.neuralVoiceSelect.value)) return;
+    settings.neuralVoiceId = els.neuralVoiceSelect.value;
+    saveSettings();
+    refreshNeuralVoiceStatus();
+    if (isPlaying && !isPaused && settings.ttsEngine === 'neural') {
+      speakCurrentSentence();
+    }
+  });
+
+  els.downloadVoiceBtn.addEventListener('click', downloadSelectedNeuralVoice);
 
   document.querySelectorAll('[data-theme-choice]').forEach((btn) => {
     btn.addEventListener('click', () => {
