@@ -7,6 +7,7 @@
     window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
   }
 
+  const APP_VERSION = 'v1.6';
   const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB client-side safety limit
   const SETTINGS_STORAGE_KEY = 'readaloud_pdf_settings_v1';
   const ACTIVE_DOC_STORAGE_KEY = 'readaloud_pdf_active_doc_v1';
@@ -135,6 +136,8 @@
     autoNextToggle: document.getElementById('autoNextToggle'),
     wakeLockToggle: document.getElementById('wakeLockToggle'),
     savedDocInfo: document.getElementById('savedDocInfo'),
+    appVersionLabel: document.getElementById('appVersionLabel'),
+    checkUpdateBtn: document.getElementById('checkUpdateBtn'),
     openLibraryFromComfortBtn: document.getElementById('openLibraryFromComfortBtn'),
     readingRuler: document.getElementById('readingRuler'),
     rulerHandle: document.getElementById('rulerHandle'),
@@ -2211,9 +2214,38 @@
     showToast('ReadAloud PDF installed!');
   });
 
+  let swRegistration = null;
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      navigator.serviceWorker
+        .register('./sw.js')
+        .then((reg) => {
+          swRegistration = reg;
+        })
+        .catch(() => {});
+    });
+  }
+
+  if (els.appVersionLabel) {
+    els.appVersionLabel.textContent = APP_VERSION;
+  }
+
+  if (els.checkUpdateBtn) {
+    els.checkUpdateBtn.addEventListener('click', async () => {
+      if (!('serviceWorker' in navigator)) {
+        window.location.reload();
+        return;
+      }
+      showToast('Checking for updates…');
+      try {
+        const reg = swRegistration || (await navigator.serviceWorker.getRegistration());
+        if (reg) {
+          await reg.update();
+        }
+        window.location.reload();
+      } catch (_) {
+        window.location.reload();
+      }
     });
   }
 
