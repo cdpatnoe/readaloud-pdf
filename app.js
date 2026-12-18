@@ -7,7 +7,7 @@
     window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
   }
 
-  const APP_VERSION = 'v1.6';
+  const APP_VERSION = 'v1.7';
   const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB client-side safety limit
   const SETTINGS_STORAGE_KEY = 'readaloud_pdf_settings_v1';
   const ACTIVE_DOC_STORAGE_KEY = 'readaloud_pdf_active_doc_v1';
@@ -1324,7 +1324,7 @@
 
       const numSamples = Math.floor(dataSize / 2);
       const samples = new Int16Array(buf, dataOffset, numSamples);
-      const threshold = 240; // ~-42 dBFS
+      const threshold = 420; // ~-38 dBFS trims faint neural breath tails
 
       let first = 0;
       while (first < numSamples && Math.abs(samples[first]) < threshold) first++;
@@ -1333,9 +1333,9 @@
       let last = numSamples - 1;
       while (last > first && Math.abs(samples[last]) < threshold) last--;
 
-      // Keep a short, natural breath (~35ms lead, ~130ms tail)
-      const leadPad = Math.round(sampleRate * 0.035);
-      const tailPad = Math.round(sampleRate * 0.13);
+      // Keep a tight, natural breath (~15ms lead, ~45ms tail)
+      const leadPad = Math.round(sampleRate * 0.015);
+      const tailPad = Math.round(sampleRate * 0.045);
       const startSample = Math.max(0, first - leadPad);
       const endSample = Math.min(numSamples, last + 1 + tailPad);
       const trimmedCount = endSample - startSample;
@@ -1434,53 +1434,71 @@
     }
   }
 
+  function playNeuralWavBlob(wavBlob, mySession, voiceId) {
+    if (mySession !== speakSessionId || !isPlaying || isPaused) {
+      hideStatus();
+      return;
+    }
+    hideStatus();
+
+    const prevUrl = currentAudioBlobUrl;
+    currentAudioBlobUrl = URL.createObjectURL(wavBlob);
+    bgAudio.muted = false;
+    bgAudio.src = currentAudioBlobUrl;
+    bgAudio.preservesPitch = true;
+    bgAudio.webkitPreservesPitch = true;
+    bgAudio.playbackRate = settings.rate;
+
+    bgAudio.onended = () => {
+      if (mySession !== speakSessionId) return;
+      currentSentenceIndex++;
+      highlightActiveSentence(true);
+      if (isPlaying && !isPaused) {
+        speakCurrentSentence(true);
+      }
+    };
+
+    bgAudio.onerror = () => {
+      if (mySession !== speakSessionId) return;
+      stopSpeech();
+      showToast('Audio playback error. Tap Read to try again.');
+    };
+
+    // Pre-generate the next 3 sentences while this one plays so screen-off transitions are gapless
+    prefetchAhead(currentPageIndex, currentSentenceIndex, voiceId);
+
+    const playPromise = bgAudio.play();
+    if (playPromise && typeof playPromise.then === 'function') {
+      playPromise
+        .then(() => {
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+          updateMediaSession();
+        })
+        .catch(() => {
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+        });
+    } else if (prevUrl) {
+      URL.revokeObjectURL(prevUrl);
+    }
+  }
+
   async function speakCurrentSentenceNeural(mySession) {
     const page = pagesData[currentPageIndex];
     const text = page.sentences[currentSentenceIndex];
     const voiceId = settings.neuralVoiceId;
     const cacheKey = getNeuralCacheKey(voiceId, text.trim());
-    const wasCached = neuralBlobCache.has(cacheKey);
 
-    if (!wasCached) {
-      showStatus('Preparing offline AI voice…');
+    // Fast path: if already prefetched, start playing synchronously with zero await hop
+    if (neuralBlobCache.has(cacheKey)) {
+      playNeuralWavBlob(neuralBlobCache.get(cacheKey), mySession, voiceId);
+      return;
     }
 
+    showStatus('Preparing offline AI voice…');
+
     try {
-      const wavBlob = await synthesizeNeuralSentence(text, voiceId, !wasCached);
-      if (mySession !== speakSessionId || !isPlaying || isPaused) {
-        hideStatus();
-        return;
-      }
-      hideStatus();
-
-      revokeCurrentAudioBlobUrl();
-      currentAudioBlobUrl = URL.createObjectURL(wavBlob);
-      bgAudio.muted = false;
-      bgAudio.src = currentAudioBlobUrl;
-      bgAudio.preservesPitch = true;
-      bgAudio.webkitPreservesPitch = true;
-      bgAudio.playbackRate = settings.rate;
-
-      bgAudio.onended = () => {
-        if (mySession !== speakSessionId) return;
-        currentSentenceIndex++;
-        highlightActiveSentence(true);
-        if (isPlaying && !isPaused) {
-          speakCurrentSentence();
-        }
-      };
-
-      bgAudio.onerror = () => {
-        if (mySession !== speakSessionId) return;
-        stopSpeech();
-        showToast('Audio playback error. Tap Read to try again.');
-      };
-
-      // Pre-generate the next 2 sentences while this one plays so screen-off transitions are gapless
-      prefetchAhead(currentPageIndex, currentSentenceIndex, voiceId);
-
-      await bgAudio.play();
-      updateMediaSession();
+      const wavBlob = await synthesizeNeuralSentence(text, voiceId, true);
+      playNeuralWavBlob(wavBlob, mySession, voiceId);
     } catch (err) {
       hideStatus();
       updateVoiceDownloadUI(false);
@@ -1524,7 +1542,7 @@
       currentSentenceIndex++;
       highlightActiveSentence(true);
       if (isPlaying && !isPaused) {
-        speakCurrentSentence();
+        speakCurrentSentence(true);
       }
       return;
     }
@@ -1559,7 +1577,7 @@
     }
   }
 
-  function speakCurrentSentence() {
+  function speakCurrentSentence(isAutoAdvance = false) {
     const page = pagesData[currentPageIndex];
     if (!page || page.sentences.length === 0) {
       stopSpeech();
@@ -1571,7 +1589,7 @@
         currentPageIndex++;
         currentSentenceIndex = 0;
         renderCurrentPage();
-        speakCurrentSentence();
+        speakCurrentSentence(true);
         return;
       }
       stopSpeech();
@@ -1584,7 +1602,9 @@
     if (settings.ttsEngine === 'neural') {
       const mySession = ++speakSessionId;
       cancelSynthSafely();
-      stopBgAudio();
+      if (!isAutoAdvance) {
+        stopBgAudio();
+      }
       isPlaying = true;
       isPaused = false;
       highlightActiveSentence(true);
@@ -1603,8 +1623,10 @@
     }
 
     const mySession = ++speakSessionId;
-    cancelSynthSafely();
-    stopBgAudio();
+    if (!isAutoAdvance) {
+      cancelSynthSafely();
+      stopBgAudio();
+    }
 
     isPlaying = true;
     isPaused = false;
@@ -1613,11 +1635,15 @@
     acquireWakeLock();
 
     const chunks = splitSpeechChunks(page.sentences[currentSentenceIndex]);
-    // Short delay after synth.cancel() prevents Android Chrome from silently dropping the next utterance
-    speakDelayTimer = setTimeout(() => {
-      if (mySession !== speakSessionId || !isPlaying || isPaused) return;
+    if (isAutoAdvance) {
       speakChunkQueue(chunks, 0, mySession);
-    }, 60);
+    } else {
+      // Short delay after synth.cancel() prevents Android Chrome from silently dropping the next utterance
+      speakDelayTimer = setTimeout(() => {
+        if (mySession !== speakSessionId || !isPlaying || isPaused) return;
+        speakChunkQueue(chunks, 0, mySession);
+      }, 60);
+    }
   }
 
   function togglePlayPause() {
