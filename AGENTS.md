@@ -4,11 +4,11 @@ Private, dyslexia-friendly, mobile-first PDF reader PWA designed for Android Chr
 - **Repository:** `https://github.com/cdpatnoe/readaloud-pdf`
 - **Live GitHub Pages URL:** `https://cdpatnoe.github.io/readaloud-pdf/`
 
-## Multi-Mac Git Workflow
-This repo is worked on from multiple Macs.
-- **Start of session:** Run `git pull --rebase` before making edits so you have the latest commits from the other Mac.
-- **End of session:** Commit changes cleanly and run `git push` to `origin main`. GitHub Pages auto-deploys from the root of `main`.
-- **Service Worker cache busting:** Whenever `index.html`, `styles.css`, or `app.js` changes, bump `CACHE_NAME` in `sw.js` (e.g., `readaloud-pdf-v3`) so installed Android PWAs receive the update.
+## Multi-Mac Git Workflow (Autonomous)
+The user has explicitly authorized the agent to manage Git automatically on this repository across both Macs without asking for confirmation on routine pulls, commits, or pushes:
+- **Start of session / before editing:** Automatically run `git pull --rebase` so you have the latest commits from the other Mac.
+- **After completing and verifying changes:** Automatically stage (`git add`), commit with a clear message, and push (`git push`) to `origin main`. GitHub Pages auto-deploys from the root of `main`.
+- **Service Worker cache busting:** Whenever `index.html`, `styles.css`, or `app.js` changes, bump `CACHE_NAME` in `sw.js` (e.g., `readaloud-pdf-v3`) before committing so installed Android PWAs receive the update.
 
 ## Architecture & Conventions
 - **Zero-build static PWA:** `index.html`, `styles.css`, `app.js`, `manifest.webmanifest`, `sw.js`, and `icons/`. Keep all asset and manifest paths relative (`./`) so GitHub Pages subpath hosting works seamlessly.
