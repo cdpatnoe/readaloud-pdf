@@ -7,7 +7,7 @@
     window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
   }
 
-  const APP_VERSION = 'v1.7';
+  const APP_VERSION = 'v1.8';
   const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB client-side safety limit
   const SETTINGS_STORAGE_KEY = 'readaloud_pdf_settings_v1';
   const ACTIVE_DOC_STORAGE_KEY = 'readaloud_pdf_active_doc_v1';
@@ -112,8 +112,9 @@
   let bgAudioUnlocked = false;
   let vitsModulePromise = null;
   let neuralPredictChain = Promise.resolve();
-  const neuralBlobCache = new Map();
-  const MAX_NEURAL_CACHE = 8;
+  const neuralPcmCache = new Map(); // key -> { samples: Int16Array, sampleRate: number }
+  const MAX_NEURAL_CACHE = 16;
+  let activeAudioSegments = []; // [{ pageIdx, sentIdx, startSec, endSec }]
   let isDownloadingVoice = false;
 
   // DOM references
@@ -236,7 +237,7 @@
     const merged = [];
     for (const part of parts) {
       const t = part.trim();
-      if (!t) continue;
+      if (!t || !/[\p{L}\p{N}]/u.test(t)) continue;
       if (
         merged.length > 0 &&
         /\b(?:Mr|Mrs|Ms|Dr|Prof|St|e\.g|i\.e|vs|etc|No|Fig)\.$/i.test(merged[merged.length - 1])
@@ -1185,6 +1186,8 @@
   function stopBgAudio() {
     bgAudio.onended = null;
     bgAudio.onerror = null;
+    bgAudio.ontimeupdate = null;
+    activeAudioSegments = [];
     try {
       bgAudio.pause();
       bgAudio.removeAttribute('src');
@@ -1269,117 +1272,161 @@
     return `${voiceId}::${text}`;
   }
 
-  function putNeuralCache(key, blob) {
-    if (neuralBlobCache.has(key)) {
-      neuralBlobCache.delete(key);
+  function putNeuralPcmCache(key, pcmObj) {
+    if (neuralPcmCache.has(key)) {
+      neuralPcmCache.delete(key);
     }
-    neuralBlobCache.set(key, blob);
-    while (neuralBlobCache.size > MAX_NEURAL_CACHE) {
-      const oldestKey = neuralBlobCache.keys().next().value;
-      neuralBlobCache.delete(oldestKey);
-    }
-  }
-
-  // Trim excessive leading/trailing silence from Piper 16-bit PCM WAV blobs
-  // to eliminate long pauses after periods between sentences.
-  async function trimWavSilence(wavBlob) {
-    try {
-      const buf = await wavBlob.arrayBuffer();
-      if (buf.byteLength <= 44) return wavBlob;
-      const view = new DataView(buf);
-
-      // Verify RIFF/WAVE header
-      const riff = String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
-      const wave = String.fromCharCode(view.getUint8(8), view.getUint8(9), view.getUint8(10), view.getUint8(11));
-      if (riff !== 'RIFF' || wave !== 'WAVE') return wavBlob;
-
-      const audioFormat = view.getUint16(20, true);
-      const numChannels = view.getUint16(22, true);
-      const sampleRate = view.getUint32(24, true);
-      const bitsPerSample = view.getUint16(34, true);
-      if (audioFormat !== 1 || numChannels !== 1 || bitsPerSample !== 16 || sampleRate < 8000) {
-        return wavBlob;
-      }
-
-      // Locate 'data' chunk safely
-      let offset = 12;
-      let dataOffset = -1;
-      let dataSize = 0;
-      while (offset + 8 <= buf.byteLength) {
-        const chunkId = String.fromCharCode(
-          view.getUint8(offset),
-          view.getUint8(offset + 1),
-          view.getUint8(offset + 2),
-          view.getUint8(offset + 3)
-        );
-        const chunkSize = view.getUint32(offset + 4, true);
-        if (chunkId === 'data') {
-          dataOffset = offset + 8;
-          dataSize = Math.min(chunkSize, buf.byteLength - dataOffset);
-          break;
-        }
-        offset += 8 + chunkSize + (chunkSize % 2);
-      }
-      if (dataOffset < 0 || dataSize < 4) return wavBlob;
-
-      const numSamples = Math.floor(dataSize / 2);
-      const samples = new Int16Array(buf, dataOffset, numSamples);
-      const threshold = 420; // ~-38 dBFS trims faint neural breath tails
-
-      let first = 0;
-      while (first < numSamples && Math.abs(samples[first]) < threshold) first++;
-      if (first >= numSamples) return wavBlob;
-
-      let last = numSamples - 1;
-      while (last > first && Math.abs(samples[last]) < threshold) last--;
-
-      // Keep a tight, natural breath (~15ms lead, ~45ms tail)
-      const leadPad = Math.round(sampleRate * 0.015);
-      const tailPad = Math.round(sampleRate * 0.045);
-      const startSample = Math.max(0, first - leadPad);
-      const endSample = Math.min(numSamples, last + 1 + tailPad);
-      const trimmedCount = endSample - startSample;
-      if (trimmedCount <= 0 || trimmedCount >= numSamples - Math.round(sampleRate * 0.05)) {
-        return wavBlob;
-      }
-
-      const trimmedBytes = trimmedCount * 2;
-      const outBuf = new ArrayBuffer(44 + trimmedBytes);
-      const outView = new DataView(outBuf);
-      const writeStr = (off, str) => {
-        for (let i = 0; i < str.length; i++) outView.setUint8(off + i, str.charCodeAt(i));
-      };
-      writeStr(0, 'RIFF');
-      outView.setUint32(4, 36 + trimmedBytes, true);
-      writeStr(8, 'WAVE');
-      writeStr(12, 'fmt ');
-      outView.setUint32(16, 16, true);
-      outView.setUint16(20, 1, true);
-      outView.setUint16(22, 1, true);
-      outView.setUint32(24, sampleRate, true);
-      outView.setUint32(28, sampleRate * 2, true);
-      outView.setUint16(32, 2, true);
-      outView.setUint16(34, 16, true);
-      writeStr(36, 'data');
-      outView.setUint32(40, trimmedBytes, true);
-      new Int16Array(outBuf, 44, trimmedCount).set(samples.subarray(startSample, endSample));
-
-      return new Blob([outBuf], { type: 'audio/wav' });
-    } catch (_) {
-      return wavBlob;
+    neuralPcmCache.set(key, pcmObj);
+    while (neuralPcmCache.size > MAX_NEURAL_CACHE) {
+      const oldestKey = neuralPcmCache.keys().next().value;
+      neuralPcmCache.delete(oldestKey);
     }
   }
 
-  function synthesizeNeuralSentence(text, voiceId, showProgress) {
+  // Decode 16-bit mono PCM from Piper WAV and aggressively trim leading/trailing silence
+  async function extractTrimmedPcm(wavBlob) {
+    const buf = await wavBlob.arrayBuffer();
+    if (buf.byteLength <= 44) return null;
+    const view = new DataView(buf);
+
+    const riff = String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
+    const wave = String.fromCharCode(view.getUint8(8), view.getUint8(9), view.getUint8(10), view.getUint8(11));
+    if (riff !== 'RIFF' || wave !== 'WAVE') return null;
+
+    const audioFormat = view.getUint16(20, true);
+    const numChannels = view.getUint16(22, true);
+    const sampleRate = view.getUint32(24, true);
+    const bitsPerSample = view.getUint16(34, true);
+    if (audioFormat !== 1 || numChannels !== 1 || bitsPerSample !== 16 || sampleRate < 8000) {
+      return null;
+    }
+
+    let offset = 12;
+    let dataOffset = -1;
+    let dataSize = 0;
+    while (offset + 8 <= buf.byteLength) {
+      const chunkId = String.fromCharCode(
+        view.getUint8(offset),
+        view.getUint8(offset + 1),
+        view.getUint8(offset + 2),
+        view.getUint8(offset + 3)
+      );
+      const chunkSize = view.getUint32(offset + 4, true);
+      if (chunkId === 'data') {
+        dataOffset = offset + 8;
+        dataSize = Math.min(chunkSize, buf.byteLength - dataOffset);
+        break;
+      }
+      offset += 8 + chunkSize + (chunkSize % 2);
+    }
+    if (dataOffset < 0 || dataSize < 4) return null;
+
+    const numSamples = Math.floor(dataSize / 2);
+    const rawSamples = new Int16Array(buf, dataOffset, numSamples);
+    const threshold = 480; // ~-36 dBFS strips faint trailing breath tails cleanly
+
+    let first = 0;
+    while (first < numSamples && Math.abs(rawSamples[first]) < threshold) first++;
+    if (first >= numSamples) {
+      return { samples: new Int16Array(0), sampleRate };
+    }
+
+    let last = numSamples - 1;
+    while (last > first && Math.abs(rawSamples[last]) < threshold) last--;
+
+    const leadPad = Math.round(sampleRate * 0.01);
+    const tailPad = Math.round(sampleRate * 0.025);
+    const startSample = Math.max(0, first - leadPad);
+    const endSample = Math.min(numSamples, last + 1 + tailPad);
+    const trimmed = new Int16Array(endSample - startSample);
+    trimmed.set(rawSamples.subarray(startSample, endSample));
+    return { samples: trimmed, sampleRate };
+  }
+
+  function encodePcmToWavBlob(samples, sampleRate) {
+    const byteLength = samples.length * 2;
+    const outBuf = new ArrayBuffer(44 + byteLength);
+    const outView = new DataView(outBuf);
+    const writeStr = (off, str) => {
+      for (let i = 0; i < str.length; i++) outView.setUint8(off + i, str.charCodeAt(i));
+    };
+    writeStr(0, 'RIFF');
+    outView.setUint32(4, 36 + byteLength, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    outView.setUint32(16, 16, true);
+    outView.setUint16(20, 1, true);
+    outView.setUint16(22, 1, true);
+    outView.setUint32(24, sampleRate, true);
+    outView.setUint32(28, sampleRate * 2, true);
+    outView.setUint16(32, 2, true);
+    outView.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    outView.setUint32(40, byteLength, true);
+    new Int16Array(outBuf, 44, samples.length).set(samples);
+    return new Blob([outBuf], { type: 'audio/wav' });
+  }
+
+  function isEndOfParagraph(page, sentIdx) {
+    if (!page || !Array.isArray(page.paragraphs)) return false;
+    for (const para of page.paragraphs) {
+      if (para.length > 0 && para[para.length - 1] === sentIdx) return true;
+    }
+    return false;
+  }
+
+  // Stitch 1 or more consecutive ready PCM sentences into one gapless WAV with exact timestamps
+  function buildStitchedWav(items, page) {
+    const sampleRate = items[0].pcm.sampleRate;
+    const sentenceGapSamples = Math.round(sampleRate * 0.085); // 85ms crisp pause after period
+    const paragraphGapSamples = Math.round(sampleRate * 0.17); // 170ms natural breath between paragraphs
+
+    let totalSamples = 0;
+    const gaps = [];
+    for (let i = 0; i < items.length; i++) {
+      totalSamples += items[i].pcm.samples.length;
+      if (i < items.length - 1) {
+        const gap = isEndOfParagraph(page, items[i].sentIdx) ? paragraphGapSamples : sentenceGapSamples;
+        gaps.push(gap);
+        totalSamples += gap;
+      }
+    }
+
+    const combined = new Int16Array(totalSamples);
+    const segments = [];
+    let cursor = 0;
+    for (let i = 0; i < items.length; i++) {
+      const s = items[i].pcm.samples;
+      const startSec = cursor / sampleRate;
+      combined.set(s, cursor);
+      cursor += s.length;
+      const gap = i < gaps.length ? gaps[i] : 0;
+      const endSec = (cursor + gap) / sampleRate;
+      segments.push({
+        pageIdx: items[i].pageIdx,
+        sentIdx: items[i].sentIdx,
+        startSec,
+        endSec
+      });
+      cursor += gap;
+    }
+
+    return {
+      wavBlob: encodePcmToWavBlob(combined, sampleRate),
+      segments
+    };
+  }
+
+  function synthesizeNeuralSentencePcm(text, voiceId, showProgress) {
     const cleanText = String(text || '').trim();
     const key = getNeuralCacheKey(voiceId, cleanText);
-    if (neuralBlobCache.has(key)) {
-      return Promise.resolve(neuralBlobCache.get(key));
+    if (neuralPcmCache.has(key)) {
+      return Promise.resolve(neuralPcmCache.get(key));
     }
 
     const task = neuralPredictChain.then(async () => {
-      if (neuralBlobCache.has(key)) {
-        return neuralBlobCache.get(key);
+      if (neuralPcmCache.has(key)) {
+        return neuralPcmCache.get(key);
       }
       const tts = await loadVitsModule();
       const rawWavBlob = await tts.predict(
@@ -1392,14 +1439,17 @@
           }
         }
       );
-      const wavBlob = await trimWavSilence(rawWavBlob);
+      const pcmObj = await extractTrimmedPcm(rawWavBlob);
       if (showProgress) {
         hideStatus();
         updateVoiceDownloadUI(false);
         refreshNeuralVoiceStatus();
       }
-      putNeuralCache(key, wavBlob);
-      return wavBlob;
+      if (pcmObj) {
+        putNeuralPcmCache(key, pcmObj);
+        return pcmObj;
+      }
+      return { rawBlob: rawWavBlob };
     });
 
     // Keep chain alive even if one synthesis fails
@@ -1424,17 +1474,32 @@
 
   function prefetchAhead(pageIdx, sentIdx, voiceId) {
     let cursor = { pageIdx, sentIdx };
-    for (let step = 0; step < 3; step++) {
+    for (let step = 0; step < 6; step++) {
       cursor = getNextSentenceCoords(cursor.pageIdx, cursor.sentIdx);
       if (!cursor) return;
       const text = pagesData[cursor.pageIdx]?.sentences?.[cursor.sentIdx];
       if (text) {
-        synthesizeNeuralSentence(text, voiceId, false).catch(() => {});
+        synthesizeNeuralSentencePcm(text, voiceId, false).catch(() => {});
       }
     }
   }
 
-  function playNeuralWavBlob(wavBlob, mySession, voiceId) {
+  function collectReadyPcmBatch(pageIdx, startSentIdx, voiceId, maxSentences = 6) {
+    const page = pagesData[pageIdx];
+    if (!page) return [];
+    const batch = [];
+    for (let i = startSentIdx; i < page.sentences.length && batch.length < maxSentences; i++) {
+      const key = getNeuralCacheKey(voiceId, page.sentences[i].trim());
+      if (!neuralPcmCache.has(key)) break;
+      const pcm = neuralPcmCache.get(key);
+      if (!pcm || !pcm.samples) break;
+      if (batch.length > 0 && pcm.sampleRate !== batch[0].pcm.sampleRate) break;
+      batch.push({ pageIdx, sentIdx: i, pcm });
+    }
+    return batch;
+  }
+
+  function playNeuralBatch(wavBlob, segments, mySession, voiceId) {
     if (mySession !== speakSessionId || !isPlaying || isPaused) {
       hideStatus();
       return;
@@ -1443,15 +1508,33 @@
 
     const prevUrl = currentAudioBlobUrl;
     currentAudioBlobUrl = URL.createObjectURL(wavBlob);
+    activeAudioSegments = segments;
+
     bgAudio.muted = false;
     bgAudio.src = currentAudioBlobUrl;
     bgAudio.preservesPitch = true;
     bgAudio.webkitPreservesPitch = true;
     bgAudio.playbackRate = settings.rate;
 
+    bgAudio.ontimeupdate = () => {
+      if (mySession !== speakSessionId || activeAudioSegments.length <= 1) return;
+      const t = bgAudio.currentTime;
+      for (const seg of activeAudioSegments) {
+        if (t >= seg.startSec && t < seg.endSec) {
+          if (seg.pageIdx === currentPageIndex && seg.sentIdx !== currentSentenceIndex) {
+            currentSentenceIndex = seg.sentIdx;
+            highlightActiveSentence(true);
+          }
+          break;
+        }
+      }
+    };
+
+    const lastSeg = segments[segments.length - 1];
     bgAudio.onended = () => {
       if (mySession !== speakSessionId) return;
-      currentSentenceIndex++;
+      activeAudioSegments = [];
+      currentSentenceIndex = lastSeg.sentIdx + 1;
       highlightActiveSentence(true);
       if (isPlaying && !isPaused) {
         speakCurrentSentence(true);
@@ -1464,8 +1547,8 @@
       showToast('Audio playback error. Tap Read to try again.');
     };
 
-    // Pre-generate the next 3 sentences while this one plays so screen-off transitions are gapless
-    prefetchAhead(currentPageIndex, currentSentenceIndex, voiceId);
+    // Pre-generate up to 6 sentences ahead of the end of this stitched batch
+    prefetchAhead(lastSeg.pageIdx, lastSeg.sentIdx, voiceId);
 
     const playPromise = bgAudio.play();
     if (playPromise && typeof playPromise.then === 'function') {
@@ -1484,21 +1567,39 @@
 
   async function speakCurrentSentenceNeural(mySession) {
     const page = pagesData[currentPageIndex];
-    const text = page.sentences[currentSentenceIndex];
     const voiceId = settings.neuralVoiceId;
-    const cacheKey = getNeuralCacheKey(voiceId, text.trim());
 
-    // Fast path: if already prefetched, start playing synchronously with zero await hop
-    if (neuralBlobCache.has(cacheKey)) {
-      playNeuralWavBlob(neuralBlobCache.get(cacheKey), mySession, voiceId);
+    // Fast path: stitch all consecutive already-prefetched sentences into one continuous WAV
+    const readyBatch = collectReadyPcmBatch(currentPageIndex, currentSentenceIndex, voiceId, 6);
+    if (readyBatch.length > 0) {
+      const { wavBlob, segments } = buildStitchedWav(readyBatch, page);
+      playNeuralBatch(wavBlob, segments, mySession, voiceId);
       return;
     }
 
+    const text = page.sentences[currentSentenceIndex];
     showStatus('Preparing offline AI voice…');
 
     try {
-      const wavBlob = await synthesizeNeuralSentence(text, voiceId, true);
-      playNeuralWavBlob(wavBlob, mySession, voiceId);
+      const pcmResult = await synthesizeNeuralSentencePcm(text, voiceId, true);
+      if (mySession !== speakSessionId || !isPlaying || isPaused) {
+        hideStatus();
+        return;
+      }
+      if (pcmResult && pcmResult.rawBlob) {
+        playNeuralBatch(
+          pcmResult.rawBlob,
+          [{ pageIdx: currentPageIndex, sentIdx: currentSentenceIndex, startSec: 0, endSec: 9999 }],
+          mySession,
+          voiceId
+        );
+        return;
+      }
+      const batch = collectReadyPcmBatch(currentPageIndex, currentSentenceIndex, voiceId, 6);
+      if (batch.length > 0) {
+        const { wavBlob, segments } = buildStitchedWav(batch, page);
+        playNeuralBatch(wavBlob, segments, mySession, voiceId);
+      }
     } catch (err) {
       hideStatus();
       updateVoiceDownloadUI(false);
@@ -1692,10 +1793,29 @@
   function jumpToSentence(idx, autoPlay) {
     const page = pagesData[currentPageIndex];
     if (!page || page.sentences.length === 0) return;
+    const targetIdx = Math.max(0, Math.min(page.sentences.length - 1, idx));
     if (settings.ttsEngine === 'neural' && (autoPlay || (isPlaying && !isPaused))) {
       unlockBgAudioElement();
+      // If target sentence is already inside the active stitched audio buffer, seek instantaneously!
+      if (isPlaying && activeAudioSegments.length > 0 && bgAudio.src) {
+        const seg = activeAudioSegments.find(
+          (s) => s.pageIdx === currentPageIndex && s.sentIdx === targetIdx
+        );
+        if (seg) {
+          currentSentenceIndex = targetIdx;
+          highlightActiveSentence(true);
+          bgAudio.currentTime = seg.startSec;
+          if (isPaused) {
+            isPaused = false;
+            acquireWakeLock();
+            updatePlayButtonUI();
+            bgAudio.play().catch(() => speakCurrentSentence());
+          }
+          return;
+        }
+      }
     }
-    currentSentenceIndex = Math.max(0, Math.min(page.sentences.length - 1, idx));
+    currentSentenceIndex = targetIdx;
     highlightActiveSentence(true);
     if (autoPlay || (isPlaying && !isPaused)) {
       isPaused = false;
