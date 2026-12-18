@@ -1,0 +1,1738 @@
+'use strict';
+
+(function () {
+  // Configure PDF.js worker safely when library is loaded
+  const PDFJS_WORKER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  if (window.pdfjsLib) {
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
+  }
+
+  const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB client-side safety limit
+  const SETTINGS_STORAGE_KEY = 'readaloud_pdf_settings_v1';
+  const ACTIVE_DOC_STORAGE_KEY = 'readaloud_pdf_active_doc_v1';
+  const IDB_NAME = 'readaloud_pdf_db';
+  const IDB_VERSION = 1;
+  const IDB_STORE = 'documents';
+  const LEGACY_DOC_KEY = 'lastDocument';
+
+  const ALLOWED_THEMES = new Set(['cream', 'yellow', 'mint', 'light', 'dark']);
+  const ALLOWED_FONTS = new Set(['system', 'verdana', 'arial', 'mono']);
+  const ALLOWED_SPACINGS = new Set(['standard', 'relaxed', 'wide']);
+  const THEME_COLORS = {
+    cream: '#1d5b4c',
+    yellow: '#1d5b4c',
+    mint: '#1d5b4c',
+    light: '#1d5b4c',
+    dark: '#181a1f'
+  };
+
+  const SAMPLE_DOC = {
+    title: 'Welcome Guide (Sample)',
+    isSample: true,
+    pages: [
+      [
+        'Welcome to ReadAloud PDF! This app reads your PDF documents aloud right on your phone or computer, with no files ever uploaded to a server.',
+        'Tap Read below to listen to this sample page. Tap the speed pill on the bottom left to change your voice or reading speed whenever you like.',
+        'Tap any sentence on the page to jump straight to it. The active sentence stays highlighted and scrolls into view automatically, while keeping your screen awake.'
+      ],
+      [
+        'To open your own PDF, tap Open at the top or drag and drop a file onto the window. Your document and reading position are saved privately on this device so you can pick up right where you left off.',
+        'Tap Comfort at the top to switch background tints, adjust text size, widen spacing, or enable the touch-draggable Reading Ruler.',
+        'You can also install ReadAloud PDF to your Android home screen for full-screen offline reading, or use Paste for emails and scanned text.'
+      ]
+    ]
+  };
+
+  const DEFAULT_SETTINGS = {
+    schemaVersion: 2,
+    voiceName: '',
+    rate: 1.0,
+    theme: 'cream',
+    fontFamily: 'system',
+    fontSize: 20,
+    spacing: 'relaxed',
+    rulerEnabled: false,
+    autoNextPage: true,
+    wakeLockEnabled: true
+  };
+
+  // App state
+  let settings = { ...DEFAULT_SETTINGS };
+  let activeDocId = null;
+  let docTitle = SAMPLE_DOC.title;
+  let docSourceType = 'sample';
+  let isSampleDoc = true;
+  let pagesData = SAMPLE_DOC.pages.map((paras) => buildPageModel(paras));
+  let libraryIndex = []; // Lightweight metadata list for UI
+  let pendingDeleteId = null;
+  let currentPageIndex = 0;
+  let currentSentenceIndex = 0;
+  let isPlaying = false;
+  let isPaused = false;
+  let availableVoices = [];
+  let currentUtterance = null;
+  const synth = window.speechSynthesis || null;
+  let speakSessionId = 0;
+  let speakDelayTimer = null;
+  let toastTimer = null;
+  let saveProgressTimer = null;
+  let wakeLockSentinel = null;
+  let deferredInstallPrompt = null;
+
+  // DOM references
+  const els = {
+    themeColorMeta: document.getElementById('themeColorMeta'),
+    docSubtitle: document.getElementById('docSubtitle'),
+    pdfFileInput: document.getElementById('pdfFileInput'),
+    installAppBtn: document.getElementById('installAppBtn'),
+    openPdfBtn: document.getElementById('openPdfBtn'),
+    libraryBtn: document.getElementById('libraryBtn'),
+    libraryCountBadge: document.getElementById('libraryCountBadge'),
+    pasteTextBtn: document.getElementById('pasteTextBtn'),
+    comfortToggleBtn: document.getElementById('comfortToggleBtn'),
+    comfortPanel: document.getElementById('comfortPanel'),
+    fontSizeSlider: document.getElementById('fontSizeSlider'),
+    fontSizeVal: document.getElementById('fontSizeVal'),
+    fontSelect: document.getElementById('fontSelect'),
+    spacingSelect: document.getElementById('spacingSelect'),
+    rulerToggle: document.getElementById('rulerToggle'),
+    autoNextToggle: document.getElementById('autoNextToggle'),
+    wakeLockToggle: document.getElementById('wakeLockToggle'),
+    savedDocInfo: document.getElementById('savedDocInfo'),
+    openLibraryFromComfortBtn: document.getElementById('openLibraryFromComfortBtn'),
+    readingRuler: document.getElementById('readingRuler'),
+    rulerHandle: document.getElementById('rulerHandle'),
+    dropOverlay: document.getElementById('dropOverlay'),
+    statusBanner: document.getElementById('statusBanner'),
+    statusText: document.getElementById('statusText'),
+    errorBanner: document.getElementById('errorBanner'),
+    errorTitle: document.getElementById('errorTitle'),
+    errorDetail: document.getElementById('errorDetail'),
+    dismissErrorBtn: document.getElementById('dismissErrorBtn'),
+    pageBadge: document.getElementById('pageBadge'),
+    readingMeta: document.getElementById('readingMeta'),
+    wakeBadge: document.getElementById('wakeBadge'),
+    readerArticle: document.getElementById('readerArticle'),
+    sentencesContainer: document.getElementById('sentencesContainer'),
+    prevPageBtn: document.getElementById('prevPageBtn'),
+    nextPageBtn: document.getElementById('nextPageBtn'),
+    pageJumpSelect: document.getElementById('pageJumpSelect'),
+    progressBar: document.getElementById('progressBar'),
+    audioDrawer: document.getElementById('audioDrawer'),
+    audioDrawerBtn: document.getElementById('audioDrawerBtn'),
+    speedPillLabel: document.getElementById('speedPillLabel'),
+    voiceSelect: document.getElementById('voiceSelect'),
+    prevSentBtn: document.getElementById('prevSentBtn'),
+    playPauseBtn: document.getElementById('playPauseBtn'),
+    playIcon: document.getElementById('playIcon'),
+    pauseIcon: document.getElementById('pauseIcon'),
+    playPauseLabel: document.getElementById('playPauseLabel'),
+    nextSentBtn: document.getElementById('nextSentBtn'),
+    stopBtn: document.getElementById('stopBtn'),
+    slowerBtn: document.getElementById('slowerBtn'),
+    fasterBtn: document.getElementById('fasterBtn'),
+    speedSlider: document.getElementById('speedSlider'),
+    speedValue: document.getElementById('speedValue'),
+    pasteModal: document.getElementById('pasteModal'),
+    pasteTitleInput: document.getElementById('pasteTitleInput'),
+    pasteTextarea: document.getElementById('pasteTextarea'),
+    closePasteModalBtn: document.getElementById('closePasteModalBtn'),
+    cancelPasteBtn: document.getElementById('cancelPasteBtn'),
+    loadPastedTextBtn: document.getElementById('loadPastedTextBtn'),
+    libraryModal: document.getElementById('libraryModal'),
+    librarySubtitle: document.getElementById('librarySubtitle'),
+    libraryList: document.getElementById('libraryList'),
+    closeLibraryModalBtn: document.getElementById('closeLibraryModalBtn'),
+    openSampleGuideBtn: document.getElementById('openSampleGuideBtn'),
+    libraryOpenPdfBtn: document.getElementById('libraryOpenPdfBtn'),
+    toast: document.getElementById('toast')
+  };
+
+  // --- Notifications ---
+  function showToast(msg) {
+    els.toast.textContent = msg;
+    els.toast.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      els.toast.classList.add('hidden');
+    }, 2600);
+  }
+
+  function showStatus(msg) {
+    els.statusText.textContent = msg;
+    els.statusBanner.classList.remove('hidden');
+  }
+
+  function hideStatus() {
+    els.statusBanner.classList.add('hidden');
+  }
+
+  function showError(title, detail) {
+    els.errorTitle.textContent = title;
+    els.errorDetail.textContent = detail;
+    els.errorBanner.classList.remove('hidden');
+  }
+
+  function hideError() {
+    els.errorBanner.classList.add('hidden');
+  }
+
+  // --- Text & Sentence Processing ---
+  function splitIntoSentences(text) {
+    const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!cleaned) return [];
+    const parts = cleaned.match(/[^.!?]+(?:[.!?]+["'”’)\]]*|\s*$)/g);
+    if (!parts) return [cleaned];
+    const merged = [];
+    for (const part of parts) {
+      const t = part.trim();
+      if (!t) continue;
+      if (
+        merged.length > 0 &&
+        /\b(?:Mr|Mrs|Ms|Dr|Prof|St|e\.g|i\.e|vs|etc|No|Fig)\.$/i.test(merged[merged.length - 1])
+      ) {
+        merged[merged.length - 1] += ' ' + t;
+      } else {
+        merged.push(t);
+      }
+    }
+    return merged;
+  }
+
+  function buildPageModel(paragraphs) {
+    const sentenceList = [];
+    const structuredParagraphs = [];
+    for (const rawPara of paragraphs) {
+      const sents = splitIntoSentences(rawPara);
+      if (sents.length === 0) continue;
+      const paraIndices = [];
+      for (const s of sents) {
+        paraIndices.push(sentenceList.length);
+        sentenceList.push(s);
+      }
+      structuredParagraphs.push(paraIndices);
+    }
+    return { sentences: sentenceList, paragraphs: structuredParagraphs };
+  }
+
+  // Split long sentences into Android-safe speech chunks (~220 chars max)
+  function splitSpeechChunks(sentence, maxLen = 220) {
+    const text = String(sentence || '').trim();
+    if (text.length <= maxLen) return [text];
+
+    const chunks = [];
+    let remaining = text;
+    while (remaining.length > maxLen) {
+      let cut = -1;
+      const slice = remaining.slice(0, maxLen);
+      for (const sep of ['; ', ': ', ' — ', ' - ', ', ']) {
+        const idx = slice.lastIndexOf(sep);
+        if (idx > maxLen * 0.45) {
+          cut = idx + sep.length;
+          break;
+        }
+      }
+      if (cut === -1) {
+        const spaceIdx = slice.lastIndexOf(' ');
+        cut = spaceIdx > maxLen * 0.35 ? spaceIdx + 1 : maxLen;
+      }
+      chunks.push(remaining.slice(0, cut).trim());
+      remaining = remaining.slice(cut).trim();
+    }
+    if (remaining) chunks.push(remaining);
+    return chunks.filter(Boolean);
+  }
+
+  // --- Settings Validation & Persistence (localStorage + optional pageVault) ---
+  function sanitizeSettings(raw) {
+    if (!raw || typeof raw !== 'object') return { ...DEFAULT_SETTINGS };
+    const fontFamily = ALLOWED_FONTS.has(raw.fontFamily)
+      ? raw.fontFamily
+      : (raw.fontFamily === 'inter' ? 'system' : DEFAULT_SETTINGS.fontFamily);
+    return {
+      schemaVersion: DEFAULT_SETTINGS.schemaVersion,
+      voiceName: typeof raw.voiceName === 'string' ? raw.voiceName.slice(0, 160) : '',
+      rate: Math.round(Math.min(2.0, Math.max(0.5, Number(raw.rate) || 1.0)) * 20) / 20,
+      theme: ALLOWED_THEMES.has(raw.theme) ? raw.theme : DEFAULT_SETTINGS.theme,
+      fontFamily,
+      fontSize: Math.round(Math.min(32, Math.max(15, Number(raw.fontSize) || 20))),
+      spacing: ALLOWED_SPACINGS.has(raw.spacing) ? raw.spacing : DEFAULT_SETTINGS.spacing,
+      rulerEnabled: Boolean(raw.rulerEnabled),
+      autoNextPage: raw.autoNextPage !== undefined ? Boolean(raw.autoNextPage) : true,
+      wakeLockEnabled: raw.wakeLockEnabled !== undefined ? Boolean(raw.wakeLockEnabled) : true
+    };
+  }
+
+  function saveSettings() {
+    try {
+      window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    } catch (_) {
+      // Ignore quota / private browsing errors
+    }
+    try {
+      if (window.pageVault && typeof window.pageVault.save === 'function') {
+        window.pageVault.save('app.state', settings).catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  async function loadSettings() {
+    let loaded = null;
+    try {
+      const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+      if (raw) loaded = JSON.parse(raw);
+    } catch (_) {}
+
+    if (!loaded) {
+      try {
+        if (window.pageVault && typeof window.pageVault.load === 'function') {
+          loaded = await window.pageVault.load('app.state');
+        }
+      } catch (_) {}
+    }
+
+    settings = sanitizeSettings(loaded);
+    applySettingsToUI();
+
+    if (availableVoices.length > 0 && settings.voiceName) {
+      const match = availableVoices.find((v) => v.name === settings.voiceName);
+      if (match) els.voiceSelect.value = match.name;
+    }
+  }
+
+  // --- IndexedDB Multi-Document Library & Progress Persistence ---
+  function generateDocId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return 'doc_' + window.crypto.randomUUID();
+    }
+    return 'doc_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+  }
+
+  function setActiveDocIdStorage(id) {
+    try {
+      if (id) {
+        window.localStorage.setItem(ACTIVE_DOC_STORAGE_KEY, id);
+      } else {
+        window.localStorage.removeItem(ACTIVE_DOC_STORAGE_KEY);
+      }
+    } catch (_) {}
+  }
+
+  function getActiveDocIdStorage() {
+    try {
+      return window.localStorage.getItem(ACTIVE_DOC_STORAGE_KEY) || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function openDocDb() {
+    return new Promise((resolve, reject) => {
+      if (!('indexedDB' in window)) {
+        reject(new Error('IndexedDB unavailable'));
+        return;
+      }
+      const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
+    });
+  }
+
+  function computeDocProgressPct(doc) {
+    const totalPages = Array.isArray(doc.pagesData) ? doc.pagesData.length : (doc.pageCount || 1);
+    if (totalPages <= 0) return 0;
+    const pIdx = Math.max(0, Math.min(totalPages - 1, Number(doc.currentPageIndex) || 0));
+    const page = Array.isArray(doc.pagesData) ? doc.pagesData[pIdx] : null;
+    const totalSents = page && Array.isArray(page.sentences) && page.sentences.length > 0 ? page.sentences.length : 1;
+    const sIdx = Math.max(0, Math.min(totalSents - 1, Number(doc.currentSentenceIndex) || 0));
+    const pageFraction = (sIdx + 1) / totalSents;
+    return Math.min(100, Math.round(((pIdx + pageFraction) / totalPages) * 100));
+  }
+
+  function formatRelativeTime(ts) {
+    if (!ts) return '';
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return 'Just now';
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}h ago`;
+    const diffDays = Math.floor(diffHr / 24);
+    if (diffDays < 7) return `${diffDays}d ago`;
+    return new Date(ts).toLocaleDateString();
+  }
+
+  async function saveActiveDocumentToDb() {
+    if (isSampleDoc || !activeDocId) return;
+    try {
+      const db = await openDocDb();
+      const now = Date.now();
+      const record = {
+        id: activeDocId,
+        title: docTitle,
+        sourceType: docSourceType,
+        pageCount: pagesData.length,
+        pagesData,
+        currentPageIndex,
+        currentSentenceIndex,
+        updatedAt: now
+      };
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(record, activeDocId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+      setActiveDocIdStorage(activeDocId);
+      await refreshLibraryIndex();
+    } catch (_) {
+      // Non-fatal if storage is blocked
+    }
+  }
+
+  function scheduleProgressSave() {
+    if (isSampleDoc || !activeDocId) return;
+    clearTimeout(saveProgressTimer);
+    saveProgressTimer = setTimeout(() => {
+      saveActiveDocumentToDb();
+    }, 400);
+  }
+
+  async function refreshLibraryIndex() {
+    try {
+      const db = await openDocDb();
+      const entries = await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const store = tx.objectStore(IDB_STORE);
+        const results = [];
+        const cursorReq = store.openCursor();
+        cursorReq.onsuccess = (e) => {
+          const cursor = e.target.result;
+          if (!cursor) {
+            resolve(results);
+            return;
+          }
+          const key = String(cursor.key);
+          const val = cursor.value;
+          if (val && typeof val.title === 'string' && Array.isArray(val.pagesData) && val.pagesData.length > 0) {
+            results.push({
+              id: key,
+              title: val.title.slice(0, 200),
+              sourceType: val.sourceType === 'text' ? 'text' : 'pdf',
+              pageCount: val.pagesData.length,
+              currentPageIndex: Number(val.currentPageIndex) || 0,
+              currentSentenceIndex: Number(val.currentSentenceIndex) || 0,
+              progressPct: computeDocProgressPct(val),
+              updatedAt: Number(val.updatedAt) || 0
+            });
+          }
+          cursor.continue();
+        };
+        cursorReq.onerror = () => reject(cursorReq.error);
+        tx.oncomplete = () => db.close();
+      });
+
+      entries.sort((a, b) => b.updatedAt - a.updatedAt);
+      libraryIndex = entries;
+      updateSavedDocUI();
+      if (!els.libraryModal.classList.contains('hidden')) {
+        renderLibraryList();
+      }
+    } catch (_) {
+      libraryIndex = [];
+      updateSavedDocUI();
+    }
+  }
+
+  async function loadDocumentById(id, showResumeToast = false) {
+    try {
+      const db = await openDocDb();
+      const record = await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(id);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+        tx.oncomplete = () => db.close();
+      });
+
+      if (
+        record &&
+        typeof record.title === 'string' &&
+        Array.isArray(record.pagesData) &&
+        record.pagesData.length > 0
+      ) {
+        stopSpeech();
+        hideError();
+        activeDocId = id;
+        docTitle = record.title.slice(0, 200);
+        docSourceType = record.sourceType === 'text' ? 'text' : 'pdf';
+        isSampleDoc = false;
+        pagesData = record.pagesData;
+        currentPageIndex = Math.max(0, Math.min(pagesData.length - 1, Number(record.currentPageIndex) || 0));
+        const maxSent = Math.max(0, (pagesData[currentPageIndex]?.sentences?.length || 1) - 1);
+        currentSentenceIndex = Math.max(0, Math.min(maxSent, Number(record.currentSentenceIndex) || 0));
+        setActiveDocIdStorage(activeDocId);
+        updateSavedDocUI();
+        renderCurrentPage();
+        if (showResumeToast) {
+          showToast(`Resumed "${docTitle}" (Page ${currentPageIndex + 1})`);
+        }
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  async function deleteDocumentById(id) {
+    try {
+      const db = await openDocDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).delete(id);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    } catch (_) {}
+
+    pendingDeleteId = null;
+    await refreshLibraryIndex();
+
+    if (activeDocId === id) {
+      if (libraryIndex.length > 0) {
+        await loadDocumentById(libraryIndex[0].id, false);
+        showToast(`Removed document. Opened "${docTitle}".`);
+      } else {
+        loadSampleGuide(false);
+        showToast('Removed document. Returned to Sample Guide.');
+      }
+    } else {
+      showToast('Removed from Library.');
+    }
+    renderLibraryList();
+  }
+
+  async function initLibraryAndResume() {
+    // Migrate legacy single-doc key if present
+    try {
+      const db = await openDocDb();
+      const legacy = await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(LEGACY_DOC_KEY);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      });
+      if (legacy && Array.isArray(legacy.pagesData) && legacy.pagesData.length > 0) {
+        const newId = generateDocId();
+        await new Promise((resolve) => {
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          const store = tx.objectStore(IDB_STORE);
+          store.put({ ...legacy, id: newId, sourceType: legacy.sourceType || 'pdf' }, newId);
+          store.delete(LEGACY_DOC_KEY);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+        setActiveDocIdStorage(newId);
+      }
+      db.close();
+    } catch (_) {}
+
+    await refreshLibraryIndex();
+
+    const savedActiveId = getActiveDocIdStorage();
+    if (savedActiveId && libraryIndex.some((d) => d.id === savedActiveId)) {
+      await loadDocumentById(savedActiveId, true);
+    } else if (libraryIndex.length > 0 && savedActiveId !== 'sample') {
+      await loadDocumentById(libraryIndex[0].id, true);
+    }
+  }
+
+  function loadSampleGuide(showNotice = true) {
+    stopSpeech();
+    hideError();
+    activeDocId = null;
+    docTitle = SAMPLE_DOC.title;
+    docSourceType = 'sample';
+    isSampleDoc = true;
+    pagesData = SAMPLE_DOC.pages.map((paras) => buildPageModel(paras));
+    currentPageIndex = 0;
+    currentSentenceIndex = 0;
+    setActiveDocIdStorage('sample');
+    updateSavedDocUI();
+    renderCurrentPage();
+    if (showNotice) showToast('Opened Welcome Guide.');
+  }
+
+  function updateSavedDocUI() {
+    const count = libraryIndex.length;
+    if (count > 0) {
+      els.libraryCountBadge.textContent = String(count);
+      els.libraryCountBadge.classList.remove('hidden');
+      els.savedDocInfo.textContent = `${count} document${count === 1 ? '' : 's'} saved privately on this device.`;
+    } else {
+      els.libraryCountBadge.classList.add('hidden');
+      els.savedDocInfo.textContent = 'Documents & progress save privately in your on-device Library.';
+    }
+  }
+
+  function createTrashIconSvg() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('class', 'icon');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('stroke-linecap', 'round');
+    path.setAttribute('stroke-linejoin', 'round');
+    path.setAttribute(
+      'd',
+      'M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16'
+    );
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function renderLibraryList() {
+    const count = libraryIndex.length;
+    els.librarySubtitle.textContent =
+      count === 0
+        ? 'No saved documents yet'
+        : `${count} document${count === 1 ? '' : 's'} saved privately on this device`;
+
+    if (count === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'library-empty';
+      empty.textContent = 'Open a PDF or paste text to add it to your offline Library. Your reading position is saved automatically.';
+      els.libraryList.replaceChildren(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const doc of libraryIndex) {
+      const isActive = !isSampleDoc && activeDocId === doc.id;
+      const item = document.createElement('div');
+      item.className = isActive ? 'library-item is-active' : 'library-item';
+      item.setAttribute('role', 'listitem');
+
+      const mainBtn = document.createElement('button');
+      mainBtn.type = 'button';
+      mainBtn.className = 'library-item-main';
+      mainBtn.addEventListener('click', async () => {
+        pendingDeleteId = null;
+        await loadDocumentById(doc.id, false);
+        closeLibraryModal();
+        showToast(`Opened "${doc.title}"`);
+      });
+
+      const topRow = document.createElement('div');
+      topRow.className = 'library-item-top';
+
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'library-item-title';
+      titleSpan.textContent = doc.title;
+      topRow.appendChild(titleSpan);
+
+      const typeTag = document.createElement('span');
+      typeTag.className = 'library-type-tag';
+      typeTag.textContent = doc.sourceType === 'text' ? 'Text' : 'PDF';
+      topRow.appendChild(typeTag);
+
+      if (isActive) {
+        const activeTag = document.createElement('span');
+        activeTag.className = 'library-active-tag';
+        activeTag.textContent = 'Open';
+        topRow.appendChild(activeTag);
+      }
+
+      const meta = document.createElement('div');
+      meta.className = 'library-item-meta';
+      const relTime = formatRelativeTime(doc.updatedAt);
+      const timeSuffix = relTime ? ` · ${relTime}` : '';
+      meta.textContent = `Page ${doc.currentPageIndex + 1} of ${doc.pageCount} · ${doc.progressPct}%${timeSuffix}`;
+
+      const track = document.createElement('div');
+      track.className = 'library-progress-track';
+      track.setAttribute('aria-hidden', 'true');
+      const fill = document.createElement('div');
+      fill.className = 'library-progress-fill';
+      fill.style.width = doc.progressPct + '%';
+      track.appendChild(fill);
+
+      mainBtn.appendChild(topRow);
+      mainBtn.appendChild(meta);
+      mainBtn.appendChild(track);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      const isConfirming = pendingDeleteId === doc.id;
+      delBtn.className = isConfirming ? 'library-delete-btn confirming' : 'library-delete-btn';
+      delBtn.setAttribute(
+        'aria-label',
+        isConfirming ? `Confirm delete ${doc.title}` : `Delete ${doc.title}`
+      );
+      if (isConfirming) {
+        delBtn.textContent = 'Remove?';
+      } else {
+        delBtn.appendChild(createTrashIconSvg());
+      }
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (pendingDeleteId === doc.id) {
+          deleteDocumentById(doc.id);
+        } else {
+          pendingDeleteId = doc.id;
+          renderLibraryList();
+        }
+      });
+
+      item.appendChild(mainBtn);
+      item.appendChild(delBtn);
+      frag.appendChild(item);
+    }
+
+    els.libraryList.replaceChildren(frag);
+  }
+
+  function openLibraryModal() {
+    pendingDeleteId = null;
+    renderLibraryList();
+    els.libraryModal.classList.remove('hidden');
+    setTimeout(() => els.closeLibraryModalBtn.focus(), 50);
+  }
+
+  function closeLibraryModal() {
+    pendingDeleteId = null;
+    els.libraryModal.classList.add('hidden');
+    els.libraryBtn.focus();
+  }
+
+  // --- Screen Wake Lock ---
+  async function acquireWakeLock() {
+    if (!settings.wakeLockEnabled || !('wakeLock' in navigator)) return;
+    if (wakeLockSentinel) return;
+    try {
+      wakeLockSentinel = await navigator.wakeLock.request('screen');
+      els.wakeBadge.classList.remove('hidden');
+      wakeLockSentinel.addEventListener('release', () => {
+        wakeLockSentinel = null;
+        els.wakeBadge.classList.add('hidden');
+      });
+    } catch (_) {
+      // Battery saver or browser policy denied wake lock
+      els.wakeBadge.classList.add('hidden');
+    }
+  }
+
+  async function releaseWakeLock() {
+    if (!wakeLockSentinel) {
+      els.wakeBadge.classList.add('hidden');
+      return;
+    }
+    try {
+      await wakeLockSentinel.release();
+    } catch (_) {}
+    wakeLockSentinel = null;
+    els.wakeBadge.classList.add('hidden');
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && isPlaying && !isPaused) {
+      acquireWakeLock();
+    }
+  });
+
+  // --- Media Session API (Android lock screen & headphone buttons) ---
+  function updateMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: docTitle,
+        artist: `Page ${currentPageIndex + 1} of ${pagesData.length}`,
+        album: 'ReadAloud PDF'
+      });
+      navigator.mediaSession.playbackState = isPlaying && !isPaused ? 'playing' : 'paused';
+    } catch (_) {}
+  }
+
+  function initMediaSessionHandlers() {
+    if (!('mediaSession' in navigator)) return;
+    const handlers = [
+      ['play', () => { if (!isPlaying || isPaused) togglePlayPause(); }],
+      ['pause', () => { if (isPlaying && !isPaused) togglePlayPause(); }],
+      ['previoustrack', () => jumpToSentence(currentSentenceIndex - 1, isPlaying && !isPaused)],
+      ['nexttrack', () => jumpToSentence(currentSentenceIndex + 1, isPlaying && !isPaused)],
+      ['stop', () => { stopSpeech(); currentSentenceIndex = 0; highlightActiveSentence(true); }]
+    ];
+    for (const [action, handler] of handlers) {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch (_) {}
+    }
+  }
+
+  // --- UI Application ---
+  function formatRate(rate) {
+    return Number(rate).toFixed(2).replace(/\.00$/, '.0').replace(/(\.\d)0$/, '$1') + '×';
+  }
+
+  function applySettingsToUI() {
+    document.body.setAttribute('data-theme', settings.theme);
+    if (els.themeColorMeta) {
+      els.themeColorMeta.setAttribute('content', THEME_COLORS[settings.theme] || '#1d5b4c');
+    }
+
+    document.querySelectorAll('[data-theme-choice]').forEach((btn) => {
+      const selected = btn.getAttribute('data-theme-choice') === settings.theme;
+      btn.classList.toggle('selected', selected);
+      btn.setAttribute('aria-pressed', String(selected));
+    });
+
+    const root = document.documentElement;
+    root.style.setProperty('--reader-size', settings.fontSize + 'px');
+    els.fontSizeSlider.value = String(settings.fontSize);
+    els.fontSizeVal.textContent = settings.fontSize + 'px';
+
+    let fontCss = "-apple-system, BlinkMacSystemFont, 'Roboto', 'Segoe UI', sans-serif";
+    if (settings.fontFamily === 'verdana') fontCss = 'Verdana, Geneva, Tahoma, sans-serif';
+    else if (settings.fontFamily === 'arial') fontCss = 'Arial, Helvetica, sans-serif';
+    else if (settings.fontFamily === 'mono') fontCss = "'Courier New', Courier, monospace";
+    root.style.setProperty('--reader-font', fontCss);
+    els.fontSelect.value = settings.fontFamily;
+
+    let leading = 1.85;
+    let tracking = '0.02em';
+    if (settings.spacing === 'standard') { leading = 1.6; tracking = '0em'; }
+    else if (settings.spacing === 'wide') { leading = 2.15; tracking = '0.05em'; }
+    root.style.setProperty('--reader-leading', String(leading));
+    root.style.setProperty('--reader-tracking', tracking);
+    els.spacingSelect.value = settings.spacing;
+
+    // Scale reading ruler height comfortably to current font size & line height
+    const rulerHeight = Math.max(44, Math.round(settings.fontSize * leading * 1.35));
+    root.style.setProperty('--ruler-height', rulerHeight + 'px');
+
+    document.body.classList.toggle('ruler-on', Boolean(settings.rulerEnabled));
+    els.rulerToggle.checked = Boolean(settings.rulerEnabled);
+    els.autoNextToggle.checked = Boolean(settings.autoNextPage);
+    els.wakeLockToggle.checked = Boolean(settings.wakeLockEnabled);
+
+    const rateLabel = formatRate(settings.rate);
+    els.speedSlider.value = String(settings.rate);
+    els.speedValue.textContent = rateLabel;
+    els.speedPillLabel.textContent = rateLabel;
+
+    document.querySelectorAll('[data-speed-preset]').forEach((btn) => {
+      const val = parseFloat(btn.getAttribute('data-speed-preset'));
+      const isSelected = Math.abs(val - settings.rate) < 0.01;
+      btn.classList.toggle('selected', isSelected);
+      btn.setAttribute('aria-pressed', String(isSelected));
+    });
+  }
+
+  // --- Voices (DOM-safe, zero innerHTML) ---
+  function setSingleSelectOption(selectEl, text, value = '') {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = text;
+    selectEl.replaceChildren(opt);
+  }
+
+  function populateVoices() {
+    if (!synth) {
+      setSingleSelectOption(els.voiceSelect, 'Speech not supported in this browser');
+      els.voiceSelect.disabled = true;
+      return;
+    }
+
+    const raw = synth.getVoices() || [];
+    if (raw.length === 0) {
+      setSingleSelectOption(els.voiceSelect, 'Default device voice');
+      return;
+    }
+
+    availableVoices = [...raw].sort((a, b) => {
+      const aLang = (a.lang || '').toLowerCase();
+      const bLang = (b.lang || '').toLowerCase();
+      const aRank = aLang.startsWith('en-us') || aLang.startsWith('en-gb') ? 0 : (aLang.startsWith('en') ? 1 : 2);
+      const bRank = bLang.startsWith('en-us') || bLang.startsWith('en-gb') ? 0 : (bLang.startsWith('en') ? 1 : 2);
+      if (aRank !== bRank) return aRank - bRank;
+      if (a.localService !== b.localService) return a.localService ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    const prevSelection = settings.voiceName || els.voiceSelect.value;
+    const frag = document.createDocumentFragment();
+    for (const voice of availableVoices) {
+      const opt = document.createElement('option');
+      opt.value = voice.name;
+      const cleanLang = voice.lang ? ` (${voice.lang})` : '';
+      opt.textContent = `${voice.name}${cleanLang}`;
+      frag.appendChild(opt);
+    }
+    els.voiceSelect.replaceChildren(frag);
+
+    if (prevSelection && availableVoices.some((v) => v.name === prevSelection)) {
+      els.voiceSelect.value = prevSelection;
+    } else {
+      const preferred =
+        availableVoices.find((v) => v.default) ||
+        availableVoices.find((v) => (v.lang || '').toLowerCase().startsWith('en')) ||
+        availableVoices[0];
+      if (preferred) {
+        els.voiceSelect.value = preferred.name;
+      }
+    }
+  }
+
+  function getSelectedVoice() {
+    const name = els.voiceSelect.value;
+    return availableVoices.find((v) => v.name === name) || null;
+  }
+
+  // --- Reading Ruler (Auto-track + Mouse + Touch Drag) ---
+  function setRulerTop(clientY) {
+    const h = els.readingRuler.offsetHeight || 54;
+    const clamped = Math.max(56, Math.min(window.innerHeight - h - 76, clientY - h / 2));
+    els.readingRuler.style.top = `${clamped}px`;
+  }
+
+  function updateRulerPositionToElement(targetEl) {
+    if (!settings.rulerEnabled || !targetEl) return;
+    const rect = targetEl.getBoundingClientRect();
+    setRulerTop(rect.top + rect.height / 2);
+  }
+
+  let isDraggingRuler = false;
+  els.rulerHandle.addEventListener('pointerdown', (e) => {
+    isDraggingRuler = true;
+    els.readingRuler.classList.add('dragging');
+    try { els.rulerHandle.setPointerCapture(e.pointerId); } catch (_) {}
+    e.preventDefault();
+  });
+
+  els.rulerHandle.addEventListener('pointermove', (e) => {
+    if (!isDraggingRuler) return;
+    setRulerTop(e.clientY);
+  });
+
+  function stopRulerDrag(e) {
+    if (!isDraggingRuler) return;
+    isDraggingRuler = false;
+    els.readingRuler.classList.remove('dragging');
+    try { els.rulerHandle.releasePointerCapture(e.pointerId); } catch (_) {}
+  }
+  els.rulerHandle.addEventListener('pointerup', stopRulerDrag);
+  els.rulerHandle.addEventListener('pointercancel', stopRulerDrag);
+
+  document.addEventListener('mousemove', (e) => {
+    if (!settings.rulerEnabled || isPlaying || isDraggingRuler) return;
+    setRulerTop(e.clientY);
+  });
+
+  // --- Page Rendering (DOM-safe, zero innerHTML) ---
+  function updateReadingMeta() {
+    const page = pagesData[currentPageIndex] || { sentences: [] };
+    const wordCount = page.sentences.reduce((sum, s) => sum + s.split(/\s+/).filter(Boolean).length, 0);
+    const mins = Math.max(1, Math.round(wordCount / (165 * settings.rate)));
+    els.readingMeta.textContent = wordCount > 0 ? `${wordCount} words · ~${mins} min` : 'No text on this page';
+  }
+
+  function renderCurrentPage() {
+    const totalPages = pagesData.length;
+    const page = pagesData[currentPageIndex] || { sentences: [], paragraphs: [] };
+
+    els.docSubtitle.textContent = docTitle;
+    els.pageBadge.textContent = `Page ${currentPageIndex + 1} of ${totalPages}`;
+    updateReadingMeta();
+
+    els.prevPageBtn.disabled = currentPageIndex <= 0;
+    els.nextPageBtn.disabled = currentPageIndex >= totalPages - 1;
+
+    // Rebuild page jump options safely
+    const selectFrag = document.createDocumentFragment();
+    for (let i = 0; i < totalPages; i++) {
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = `Page ${i + 1} of ${totalPages}`;
+      if (i === currentPageIndex) opt.selected = true;
+      selectFrag.appendChild(opt);
+    }
+    els.pageJumpSelect.replaceChildren(selectFrag);
+
+    if (page.sentences.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'muted-note';
+      p.textContent = 'This page does not contain selectable text. Try the next page, or use Paste for scanned pages.';
+      els.sentencesContainer.replaceChildren(p);
+      updateProgressUI();
+      updateMediaSession();
+      return;
+    }
+
+    const contentFrag = document.createDocumentFragment();
+    page.paragraphs.forEach((indices) => {
+      const p = document.createElement('p');
+      indices.forEach((sIdx, pos) => {
+        const span = document.createElement('span');
+        span.className = 'sentence-span';
+        span.dataset.sentenceIndex = String(sIdx);
+        span.setAttribute('role', 'button');
+        span.setAttribute('tabindex', '0');
+        span.textContent = page.sentences[sIdx];
+        if (sIdx === currentSentenceIndex) {
+          span.classList.add('active');
+        }
+        span.addEventListener('click', () => {
+          jumpToSentence(sIdx, true);
+        });
+        span.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            jumpToSentence(sIdx, true);
+          }
+        });
+        p.appendChild(span);
+        if (pos < indices.length - 1) {
+          p.appendChild(document.createTextNode(' '));
+        }
+      });
+      contentFrag.appendChild(p);
+    });
+    els.sentencesContainer.replaceChildren(contentFrag);
+
+    highlightActiveSentence(false);
+    updateProgressUI();
+    updateMediaSession();
+  }
+
+  function highlightActiveSentence(shouldScroll = true) {
+    let activeEl = null;
+    els.sentencesContainer.querySelectorAll('.sentence-span').forEach((span) => {
+      const idx = Number(span.dataset.sentenceIndex);
+      const isActive = idx === currentSentenceIndex;
+      span.classList.toggle('active', isActive);
+      span.setAttribute('aria-current', isActive ? 'true' : 'false');
+      if (isActive) activeEl = span;
+    });
+    if (activeEl) {
+      if (shouldScroll) {
+        activeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      requestAnimationFrame(() => updateRulerPositionToElement(activeEl));
+    }
+    updateProgressUI();
+    scheduleProgressSave();
+  }
+
+  function updateProgressUI() {
+    const page = pagesData[currentPageIndex] || { sentences: [] };
+    const total = page.sentences.length;
+    if (total === 0) {
+      els.progressBar.style.width = '0%';
+      return;
+    }
+    const pct = Math.min(100, Math.round(((currentSentenceIndex + 1) / total) * 100));
+    els.progressBar.style.width = pct + '%';
+  }
+
+  function updatePlayButtonUI() {
+    if (isPlaying && !isPaused) {
+      els.playIcon.classList.add('hidden');
+      els.pauseIcon.classList.remove('hidden');
+      els.playPauseLabel.textContent = 'Pause';
+      els.playPauseBtn.setAttribute('aria-label', 'Pause reading');
+    } else if (isPlaying && isPaused) {
+      els.playIcon.classList.remove('hidden');
+      els.pauseIcon.classList.add('hidden');
+      els.playPauseLabel.textContent = 'Resume';
+      els.playPauseBtn.setAttribute('aria-label', 'Resume reading');
+    } else {
+      els.playIcon.classList.remove('hidden');
+      els.pauseIcon.classList.add('hidden');
+      els.playPauseLabel.textContent = 'Read';
+      els.playPauseBtn.setAttribute('aria-label', 'Read aloud');
+    }
+    updateMediaSession();
+  }
+
+  // --- Android-Reliable Speech Synthesis Engine ---
+  function cancelSynthSafely() {
+    clearTimeout(speakDelayTimer);
+    speakDelayTimer = null;
+    if (synth) {
+      try { synth.cancel(); } catch (_) {}
+    }
+    currentUtterance = null;
+  }
+
+  function stopSpeech() {
+    speakSessionId++;
+    cancelSynthSafely();
+    isPlaying = false;
+    isPaused = false;
+    releaseWakeLock();
+    updatePlayButtonUI();
+  }
+
+  function speakChunkQueue(chunks, chunkIdx, sessionId) {
+    if (sessionId !== speakSessionId) return;
+    if (chunkIdx >= chunks.length) {
+      currentSentenceIndex++;
+      highlightActiveSentence(true);
+      if (isPlaying && !isPaused) {
+        speakCurrentSentence();
+      }
+      return;
+    }
+
+    const utt = new SpeechSynthesisUtterance(chunks[chunkIdx]);
+    const voice = getSelectedVoice();
+    if (voice) {
+      utt.voice = voice;
+      utt.lang = voice.lang;
+    }
+    utt.rate = settings.rate;
+    utt.pitch = 1.0;
+
+    utt.onend = () => {
+      if (sessionId !== speakSessionId) return;
+      speakChunkQueue(chunks, chunkIdx + 1, sessionId);
+    };
+
+    utt.onerror = (e) => {
+      if (sessionId !== speakSessionId) return;
+      if (e.error === 'interrupted' || e.error === 'canceled') return;
+      stopSpeech();
+      showToast('Could not play audio. Try selecting another voice.');
+    };
+
+    currentUtterance = utt;
+    try {
+      synth.speak(utt);
+    } catch (_) {
+      stopSpeech();
+      showToast('Speech playback failed. Tap Read to try again.');
+    }
+  }
+
+  function speakCurrentSentence() {
+    if (!synth) {
+      showError(
+        'Speech not available',
+        'This browser does not support built-in text-to-speech. Try Chrome on Android, Edge, or Safari.'
+      );
+      return;
+    }
+
+    const page = pagesData[currentPageIndex];
+    if (!page || page.sentences.length === 0) {
+      stopSpeech();
+      return;
+    }
+
+    if (currentSentenceIndex >= page.sentences.length) {
+      if (settings.autoNextPage && currentPageIndex < pagesData.length - 1) {
+        currentPageIndex++;
+        currentSentenceIndex = 0;
+        renderCurrentPage();
+        speakCurrentSentence();
+        return;
+      }
+      stopSpeech();
+      currentSentenceIndex = 0;
+      highlightActiveSentence(false);
+      showToast('Finished reading page.');
+      return;
+    }
+
+    const mySession = ++speakSessionId;
+    cancelSynthSafely();
+
+    isPlaying = true;
+    isPaused = false;
+    highlightActiveSentence(true);
+    updatePlayButtonUI();
+    acquireWakeLock();
+
+    const chunks = splitSpeechChunks(page.sentences[currentSentenceIndex]);
+    // Short delay after synth.cancel() prevents Android Chrome from silently dropping the next utterance
+    speakDelayTimer = setTimeout(() => {
+      if (mySession !== speakSessionId || !isPlaying || isPaused) return;
+      speakChunkQueue(chunks, 0, mySession);
+    }, 60);
+  }
+
+  function togglePlayPause() {
+    if (!isPlaying) {
+      speakCurrentSentence();
+      return;
+    }
+    if (!isPaused) {
+      // Android Chrome's synth.pause()/resume() often hangs; cancel cleanly and resume from the current sentence
+      speakSessionId++;
+      cancelSynthSafely();
+      isPaused = true;
+      releaseWakeLock();
+      updatePlayButtonUI();
+    } else {
+      isPaused = false;
+      speakCurrentSentence();
+    }
+  }
+
+  function jumpToSentence(idx, autoPlay) {
+    const page = pagesData[currentPageIndex];
+    if (!page || page.sentences.length === 0) return;
+    currentSentenceIndex = Math.max(0, Math.min(page.sentences.length - 1, idx));
+    highlightActiveSentence(true);
+    if (autoPlay || (isPlaying && !isPaused)) {
+      isPaused = false;
+      speakCurrentSentence();
+    }
+  }
+
+  function goToPage(idx) {
+    if (idx < 0 || idx >= pagesData.length) return;
+    const wasPlaying = isPlaying && !isPaused;
+    stopSpeech();
+    currentPageIndex = idx;
+    currentSentenceIndex = 0;
+    renderCurrentPage();
+    scheduleProgressSave();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (wasPlaying) {
+      speakCurrentSentence();
+    }
+  }
+
+  function setSpeed(newRate, persist = true) {
+    const clamped = Math.round(Math.min(2.0, Math.max(0.5, Number(newRate) || 1.0)) * 20) / 20;
+    settings.rate = clamped;
+    applySettingsToUI();
+    updateReadingMeta();
+    if (persist) saveSettings();
+    if (isPlaying && !isPaused) {
+      speakCurrentSentence();
+    }
+  }
+
+  // --- PDF Extraction ---
+  function extractParagraphsFromTextContent(textContent) {
+    const items = (textContent.items || []).filter(
+      (item) => typeof item.str === 'string' && item.str.trim() !== ''
+    );
+    if (items.length === 0) return [];
+
+    const lines = [];
+    for (const item of items) {
+      const y = Math.round(item.transform[5] / 4) * 4;
+      const x = item.transform[4];
+      const height = Math.abs(item.height || item.transform[0] || 12);
+      let line = lines.find((l) => Math.abs(l.y - y) <= Math.max(3, height * 0.45));
+      if (!line) {
+        line = { y, height, items: [] };
+        lines.push(line);
+      }
+      line.items.push({ x, str: item.str, width: item.width || 0 });
+    }
+
+    lines.sort((a, b) => b.y - a.y);
+
+    const lineTexts = lines
+      .map((l) => {
+        l.items.sort((a, b) => a.x - b.x);
+        let text = '';
+        let lastEnd = null;
+        for (const it of l.items) {
+          if (
+            lastEnd !== null &&
+            it.x - lastEnd > l.height * 0.25 &&
+            !text.endsWith(' ') &&
+            !it.str.startsWith(' ')
+          ) {
+            text += ' ';
+          }
+          text += it.str;
+          lastEnd = it.x + it.width;
+        }
+        return { y: l.y, height: l.height, text: text.trim() };
+      })
+      .filter((l) => l.text.length > 0);
+
+    const paragraphs = [];
+    let current = '';
+    let prevY = null;
+    let prevHeight = 12;
+
+    for (const line of lineTexts) {
+      const gap = prevY !== null ? prevY - line.y : 0;
+      const isNewParagraph = prevY !== null && gap > prevHeight * 1.65;
+      if (isNewParagraph) {
+        if (current.trim()) paragraphs.push(current.trim());
+        current = line.text;
+      } else if (!current) {
+        current = line.text;
+      } else if (current.endsWith('-') && !current.endsWith(' -')) {
+        current = current.slice(0, -1) + line.text;
+      } else {
+        current += ' ' + line.text;
+      }
+      prevY = line.y;
+      prevHeight = line.height || prevHeight;
+    }
+    if (current.trim()) paragraphs.push(current.trim());
+    return paragraphs;
+  }
+
+  function hasPdfMagicBytes(arrayBuffer) {
+    if (!arrayBuffer || arrayBuffer.byteLength < 5) return false;
+    const header = new Uint8Array(arrayBuffer, 0, 5);
+    return (
+      header[0] === 0x25 && // %
+      header[1] === 0x50 && // P
+      header[2] === 0x44 && // D
+      header[3] === 0x46 && // F
+      header[4] === 0x2d    // -
+    );
+  }
+
+  async function handlePdfFile(file) {
+    if (!file) return;
+    const lowerName = (file.name || '').toLowerCase();
+    if (!lowerName.endsWith('.pdf') && file.type !== 'application/pdf') {
+      showError('Not a PDF file', 'Please select a .pdf file, or use Paste for other documents.');
+      return;
+    }
+    if (file.size > MAX_PDF_BYTES) {
+      showError('File too large', 'Please choose a PDF smaller than 50 MB.');
+      return;
+    }
+    if (!window.pdfjsLib) {
+      showError(
+        'PDF library unavailable',
+        'Could not load the PDF reader component. Connect to the internet once to cache it for offline use, or use Paste.'
+      );
+      return;
+    }
+
+    stopSpeech();
+    hideError();
+    const safeDisplayName = (file.name || 'document.pdf').replace(/\.pdf$/i, '').slice(0, 120);
+    showStatus(`Opening "${safeDisplayName}"…`);
+
+    try {
+      const arrayBuffer = await file.arrayBuffer();
+      if (!hasPdfMagicBytes(arrayBuffer)) {
+        hideStatus();
+        showError('Invalid PDF file', 'This file does not appear to be a valid PDF document.');
+        return;
+      }
+
+      const loadingTask = window.pdfjsLib.getDocument({
+        data: arrayBuffer,
+        isEvalSupported: false
+      });
+      const pdf = await loadingTask.promise;
+
+      const extractedPages = [];
+      let totalSentences = 0;
+
+      for (let i = 1; i <= pdf.numPages; i++) {
+        showStatus(`Reading page ${i} of ${pdf.numPages}…`);
+        const page = await pdf.getPage(i);
+        const content = await page.getTextContent();
+        const paras = extractParagraphsFromTextContent(content);
+        const model = buildPageModel(paras);
+        totalSentences += model.sentences.length;
+        extractedPages.push(model);
+      }
+
+      hideStatus();
+
+      if (totalSentences === 0) {
+        showError(
+          'No selectable text found',
+          'This PDF appears to be made of scanned images. Run OCR on it first or copy and paste the text using Paste.'
+        );
+        return;
+      }
+
+      activeDocId = generateDocId();
+      docTitle = safeDisplayName || 'PDF Document';
+      docSourceType = 'pdf';
+      isSampleDoc = false;
+      pagesData = extractedPages;
+      currentPageIndex = 0;
+      currentSentenceIndex = 0;
+      updateSavedDocUI();
+      renderCurrentPage();
+      await saveActiveDocumentToDb();
+      showToast(`Saved "${docTitle}" (${pdf.numPages} page${pdf.numPages === 1 ? '' : 's'}) to Library!`);
+    } catch (err) {
+      hideStatus();
+      showError(
+        'Could not open this PDF',
+        err && err.name === 'PasswordException'
+          ? 'This PDF is password-protected. Please unlock it first before opening it here.'
+          : 'The file could not be parsed. Try another PDF or copy the text into Paste.'
+      );
+    }
+  }
+
+  // --- Touch Swipe for Page Navigation ---
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchTracking = false;
+
+  els.readerArticle.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length !== 1) return;
+      touchStartX = e.touches[0].clientX;
+      touchStartY = e.touches[0].clientY;
+      touchTracking = true;
+    },
+    { passive: true }
+  );
+
+  els.readerArticle.addEventListener(
+    'touchend',
+    (e) => {
+      if (!touchTracking || e.changedTouches.length !== 1) return;
+      touchTracking = false;
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      const dy = e.changedTouches[0].clientY - touchStartY;
+      if (Math.abs(dx) > 75 && Math.abs(dx) > Math.abs(dy) * 1.8) {
+        if (dx < 0 && currentPageIndex < pagesData.length - 1) {
+          goToPage(currentPageIndex + 1);
+        } else if (dx > 0 && currentPageIndex > 0) {
+          goToPage(currentPageIndex - 1);
+        }
+      }
+    },
+    { passive: true }
+  );
+
+  // --- Event Listeners ---
+  els.openPdfBtn.addEventListener('click', () => els.pdfFileInput.click());
+  els.pdfFileInput.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) handlePdfFile(file);
+    e.target.value = '';
+  });
+
+  els.dismissErrorBtn.addEventListener('click', hideError);
+  els.libraryBtn.addEventListener('click', openLibraryModal);
+  els.openLibraryFromComfortBtn.addEventListener('click', openLibraryModal);
+  els.closeLibraryModalBtn.addEventListener('click', closeLibraryModal);
+  els.libraryModal.addEventListener('click', (e) => {
+    if (e.target === els.libraryModal) closeLibraryModal();
+  });
+  els.openSampleGuideBtn.addEventListener('click', () => {
+    loadSampleGuide(true);
+    closeLibraryModal();
+  });
+  els.libraryOpenPdfBtn.addEventListener('click', () => {
+    closeLibraryModal();
+    els.pdfFileInput.click();
+  });
+
+  // Drag & Drop
+  let dragCounter = 0;
+  window.addEventListener('dragenter', (e) => {
+    if (e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')) {
+      e.preventDefault();
+      dragCounter++;
+      els.dropOverlay.classList.add('visible');
+    }
+  });
+  window.addEventListener('dragover', (e) => {
+    if (e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')) {
+      e.preventDefault();
+    }
+  });
+  window.addEventListener('dragleave', () => {
+    dragCounter = Math.max(0, dragCounter - 1);
+    if (dragCounter === 0) {
+      els.dropOverlay.classList.remove('visible');
+    }
+  });
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragCounter = 0;
+    els.dropOverlay.classList.remove('visible');
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) handlePdfFile(file);
+  });
+
+  // Comfort Panel Toggle
+  els.comfortToggleBtn.addEventListener('click', () => {
+    const isHidden = els.comfortPanel.classList.toggle('hidden');
+    els.comfortToggleBtn.setAttribute('aria-expanded', String(!isHidden));
+  });
+
+  // Bottom Audio Drawer Toggle
+  els.audioDrawerBtn.addEventListener('click', () => {
+    const isHidden = els.audioDrawer.classList.toggle('hidden');
+    els.audioDrawerBtn.setAttribute('aria-expanded', String(!isHidden));
+  });
+
+  document.querySelectorAll('[data-theme-choice]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const choice = btn.getAttribute('data-theme-choice');
+      if (ALLOWED_THEMES.has(choice)) {
+        settings.theme = choice;
+        applySettingsToUI();
+        saveSettings();
+      }
+    });
+  });
+
+  els.fontSizeSlider.addEventListener('input', () => {
+    settings.fontSize = Number(els.fontSizeSlider.value);
+    applySettingsToUI();
+  });
+  els.fontSizeSlider.addEventListener('change', saveSettings);
+
+  els.fontSelect.addEventListener('change', () => {
+    if (ALLOWED_FONTS.has(els.fontSelect.value)) {
+      settings.fontFamily = els.fontSelect.value;
+      applySettingsToUI();
+      saveSettings();
+    }
+  });
+
+  els.spacingSelect.addEventListener('change', () => {
+    if (ALLOWED_SPACINGS.has(els.spacingSelect.value)) {
+      settings.spacing = els.spacingSelect.value;
+      applySettingsToUI();
+      saveSettings();
+    }
+  });
+
+  els.rulerToggle.addEventListener('change', () => {
+    settings.rulerEnabled = els.rulerToggle.checked;
+    applySettingsToUI();
+    const active = els.sentencesContainer.querySelector('.sentence-span.active');
+    if (active) updateRulerPositionToElement(active);
+    saveSettings();
+  });
+
+  els.autoNextToggle.addEventListener('change', () => {
+    settings.autoNextPage = els.autoNextToggle.checked;
+    saveSettings();
+  });
+
+  els.wakeLockToggle.addEventListener('change', () => {
+    settings.wakeLockEnabled = els.wakeLockToggle.checked;
+    if (!settings.wakeLockEnabled) {
+      releaseWakeLock();
+    } else if (isPlaying && !isPaused) {
+      acquireWakeLock();
+    }
+    saveSettings();
+  });
+
+  // Playback Controls
+  els.playPauseBtn.addEventListener('click', togglePlayPause);
+  els.prevSentBtn.addEventListener('click', () => jumpToSentence(currentSentenceIndex - 1, false));
+  els.nextSentBtn.addEventListener('click', () => jumpToSentence(currentSentenceIndex + 1, false));
+  els.stopBtn.addEventListener('click', () => {
+    stopSpeech();
+    currentSentenceIndex = 0;
+    highlightActiveSentence(true);
+  });
+
+  els.prevPageBtn.addEventListener('click', () => goToPage(currentPageIndex - 1));
+  els.nextPageBtn.addEventListener('click', () => goToPage(currentPageIndex + 1));
+  els.pageJumpSelect.addEventListener('change', () => goToPage(Number(els.pageJumpSelect.value)));
+
+  // Voice & Speed Controls
+  els.voiceSelect.addEventListener('change', () => {
+    settings.voiceName = els.voiceSelect.value;
+    saveSettings();
+    if (isPlaying && !isPaused) {
+      speakCurrentSentence();
+    }
+  });
+
+  els.speedSlider.addEventListener('input', () => setSpeed(els.speedSlider.value, false));
+  els.speedSlider.addEventListener('change', () => setSpeed(els.speedSlider.value, true));
+  els.slowerBtn.addEventListener('click', () => setSpeed(settings.rate - 0.1, true));
+  els.fasterBtn.addEventListener('click', () => setSpeed(settings.rate + 0.1, true));
+  document.querySelectorAll('[data-speed-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setSpeed(parseFloat(btn.getAttribute('data-speed-preset')), true);
+    });
+  });
+
+  // Paste Text Modal
+  function openPasteModal() {
+    els.pasteModal.classList.remove('hidden');
+    setTimeout(() => els.pasteTextarea.focus(), 50);
+  }
+  function closePasteModal() {
+    els.pasteModal.classList.add('hidden');
+    els.pasteTextBtn.focus();
+  }
+  els.pasteTextBtn.addEventListener('click', openPasteModal);
+  els.closePasteModalBtn.addEventListener('click', closePasteModal);
+  els.cancelPasteBtn.addEventListener('click', closePasteModal);
+  els.pasteModal.addEventListener('click', (e) => {
+    if (e.target === els.pasteModal) closePasteModal();
+  });
+
+  els.loadPastedTextBtn.addEventListener('click', async () => {
+    const text = els.pasteTextarea.value.trim();
+    if (!text) {
+      showToast('Paste some text first.');
+      return;
+    }
+    stopSpeech();
+    hideError();
+    const paras = text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+    const customTitle = els.pasteTitleInput ? els.pasteTitleInput.value.trim() : '';
+    const autoTitle = text.replace(/\s+/g, ' ').slice(0, 42) + (text.length > 42 ? '…' : '');
+    activeDocId = generateDocId();
+    docTitle = customTitle || autoTitle || 'Pasted Text';
+    docSourceType = 'text';
+    isSampleDoc = false;
+    pagesData = [buildPageModel(paras)];
+    currentPageIndex = 0;
+    currentSentenceIndex = 0;
+    updateSavedDocUI();
+    renderCurrentPage();
+    await saveActiveDocumentToDb();
+    if (els.pasteTitleInput) els.pasteTitleInput.value = '';
+    els.pasteTextarea.value = '';
+    closePasteModal();
+    showToast(`Saved "${docTitle}" to Library!`);
+  });
+
+  // Keyboard shortcuts
+  document.addEventListener('keydown', (e) => {
+    const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (!els.pasteModal.classList.contains('hidden')) {
+      if (e.key === 'Escape') closePasteModal();
+      return;
+    }
+    if (!els.libraryModal.classList.contains('hidden')) {
+      if (e.key === 'Escape') closeLibraryModal();
+      return;
+    }
+
+    if (e.code === 'Space') {
+      e.preventDefault();
+      togglePlayPause();
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      jumpToSentence(currentSentenceIndex + 1, false);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      jumpToSentence(currentSentenceIndex - 1, false);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setSpeed(settings.rate + 0.1, true);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setSpeed(settings.rate - 0.1, true);
+    } else if (e.key.toLowerCase() === 'r') {
+      settings.rulerEnabled = !settings.rulerEnabled;
+      applySettingsToUI();
+      const active = els.sentencesContainer.querySelector('.sentence-span.active');
+      if (active) updateRulerPositionToElement(active);
+      saveSettings();
+    }
+  });
+
+  // Keep ruler aligned on scroll / resize
+  window.addEventListener(
+    'scroll',
+    () => {
+      if (settings.rulerEnabled && isPlaying) {
+        const active = els.sentencesContainer.querySelector('.sentence-span.active');
+        if (active) updateRulerPositionToElement(active);
+      }
+    },
+    { passive: true }
+  );
+  window.addEventListener('resize', () => {
+    if (settings.rulerEnabled) {
+      const active = els.sentencesContainer.querySelector('.sentence-span.active');
+      if (active) updateRulerPositionToElement(active);
+    }
+  });
+
+  // --- PWA Install Prompt, Service Worker & File Handler ---
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    els.installAppBtn.classList.remove('hidden');
+  });
+
+  els.installAppBtn.addEventListener('click', async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    try {
+      const choice = await deferredInstallPrompt.userChoice;
+      if (choice && choice.outcome === 'accepted') {
+        showToast('Installing ReadAloud PDF…');
+      }
+    } catch (_) {}
+    deferredInstallPrompt = null;
+    els.installAppBtn.classList.add('hidden');
+  });
+
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    els.installAppBtn.classList.add('hidden');
+    showToast('ReadAloud PDF installed!');
+  });
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+  }
+
+  // Handle PDF files opened via PWA file_handlers
+  if ('launchQueue' in window && window.launchQueue) {
+    window.launchQueue.setConsumer(async (launchParams) => {
+      if (!launchParams.files || launchParams.files.length === 0) return;
+      try {
+        const handle = launchParams.files[0];
+        const file = await handle.getFile();
+        if (file) handlePdfFile(file);
+      } catch (_) {}
+    });
+  }
+
+  // --- Initialize ---
+  if (synth && 'onvoiceschanged' in synth) {
+    synth.onvoiceschanged = populateVoices;
+  }
+  populateVoices();
+  initMediaSessionHandlers();
+  updateSavedDocUI();
+  renderCurrentPage();
+  loadSettings().then(() => {
+    initLibraryAndResume();
+  });
+
+  if (window.pageVault && typeof window.pageVault.onRestore === 'function') {
+    window.pageVault.onRestore(() => {
+      loadSettings();
+    });
+  }
+})();
