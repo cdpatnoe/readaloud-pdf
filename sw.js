@@ -1,4 +1,4 @@
-const CACHE_NAME = 'readaloud-pdf-v11';
+const CACHE_NAME = 'readaloud-pdf-v12';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -69,26 +69,34 @@ self.addEventListener('fetch', (event) => {
 
   if (!isSameOrigin && !isTrustedPdfCdn && !isTrustedTtsCdn) return;
 
-  // Cache-first for app shell and pinned PDF.js assets, updating cache in background for same-origin
-  event.respondWith(
-    caches.match(request).then((cached) => {
-      const networkFetch = fetch(request)
+  // Same-origin app shell: network-first with cache fallback so updates appear on the first refresh,
+  // while still working 100% offline when there is no connection.
+  if (isSameOrigin) {
+    event.respondWith(
+      fetch(request, { cache: 'no-cache' })
         .then((response) => {
-          if (response && response.ok && (response.type === 'basic' || response.type === 'cors')) {
+          if (response && response.ok && response.type === 'basic') {
             const clone = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
           }
           return response;
         })
-        .catch(() => cached);
+        .catch(() => caches.match(request))
+    );
+    return;
+  }
 
-      if (cached) {
-        if (isSameOrigin) {
-          event.waitUntil(networkFetch);
+  // Pinned third-party CDN assets (PDF.js, ONNX Runtime, Piper WASM): cache-first for fast offline use
+  event.respondWith(
+    caches.match(request).then((cached) => {
+      if (cached) return cached;
+      return fetch(request).then((response) => {
+        if (response && response.ok && (response.type === 'basic' || response.type === 'cors')) {
+          const clone = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
         }
-        return cached;
-      }
-      return networkFetch;
+        return response;
+      });
     })
   );
 });

@@ -7,7 +7,7 @@
     window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
   }
 
-  const APP_VERSION = 'v2.0';
+  const APP_VERSION = 'v2.1';
   const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB client-side safety limit
   const SETTINGS_STORAGE_KEY = 'readaloud_pdf_settings_v1';
   const ACTIVE_DOC_STORAGE_KEY = 'readaloud_pdf_active_doc_v1';
@@ -2470,20 +2470,37 @@
 
   if (els.checkUpdateBtn) {
     els.checkUpdateBtn.addEventListener('click', async () => {
-      if (!('serviceWorker' in navigator)) {
-        window.location.reload();
-        return;
-      }
-      showToast('Checking for updates…');
+      showToast('Updating to latest version…');
       try {
-        const reg = swRegistration || (await navigator.serviceWorker.getRegistration());
-        if (reg) {
-          await reg.update();
+        // Clear app-shell caches only (IndexedDB Library & OPFS offline voices stay intact)
+        if ('caches' in window) {
+          const keys = await window.caches.keys();
+          await Promise.all(
+            keys
+              .filter((k) => k.startsWith('readaloud-pdf-'))
+              .map((k) => window.caches.delete(k))
+          );
         }
-        window.location.reload();
-      } catch (_) {
-        window.location.reload();
-      }
+        if ('serviceWorker' in navigator) {
+          const reg = swRegistration || (await navigator.serviceWorker.getRegistration());
+          if (reg) {
+            await reg.update();
+            const worker = reg.installing || reg.waiting;
+            if (worker) {
+              await new Promise((resolve) => {
+                const timer = setTimeout(resolve, 2500);
+                worker.addEventListener('statechange', () => {
+                  if (worker.state === 'activated' || worker.state === 'redundant') {
+                    clearTimeout(timer);
+                    resolve();
+                  }
+                });
+              });
+            }
+          }
+        }
+      } catch (_) {}
+      window.location.reload();
     });
   }
 
