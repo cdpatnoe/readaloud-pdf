@@ -7,7 +7,7 @@
     window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
   }
 
-  const APP_VERSION = 'v1.8';
+  const APP_VERSION = 'v1.9';
   const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB client-side safety limit
   const SETTINGS_STORAGE_KEY = 'readaloud_pdf_settings_v1';
   const ACTIVE_DOC_STORAGE_KEY = 'readaloud_pdf_active_doc_v1';
@@ -113,7 +113,7 @@
   let vitsModulePromise = null;
   let neuralPredictChain = Promise.resolve();
   const neuralPcmCache = new Map(); // key -> { samples: Int16Array, sampleRate: number }
-  const MAX_NEURAL_CACHE = 16;
+  const MAX_NEURAL_CACHE = 24;
   let activeAudioSegments = []; // [{ pageIdx, sentIdx, startSec, endSec }]
   let isDownloadingVoice = false;
 
@@ -1217,13 +1217,34 @@
     return vitsModulePromise;
   }
 
+  // Check OPFS directly for the exact .onnx and .onnx.json files mapped by PATH_MAP[voiceId].
+  // Works reliably for both built-in Piper voices and custom models (e.g. SPICOR en_IN).
+  async function isNeuralVoiceCached(voiceId) {
+    try {
+      if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+        return false;
+      }
+      const tts = await loadVitsModule();
+      const relPath = tts && tts.PATH_MAP ? tts.PATH_MAP[voiceId] : null;
+      if (!relPath) return false;
+      const onnxName = relPath.split('/').pop();
+      const jsonName = onnxName + '.json';
+
+      const root = await navigator.storage.getDirectory();
+      const piperDir = await root.getDirectoryHandle('piper', { create: false });
+      const onnxFile = await (await piperDir.getFileHandle(onnxName)).getFile();
+      const jsonFile = await (await piperDir.getFileHandle(jsonName)).getFile();
+      return onnxFile.size > 100000 && jsonFile.size > 100;
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function refreshNeuralVoiceStatus() {
     if (settings.ttsEngine !== 'neural') return;
     try {
-      const tts = await loadVitsModule();
-      const stored = typeof tts.stored === 'function' ? await tts.stored() : [];
-      const isCached = Array.isArray(stored) && stored.includes(settings.neuralVoiceId);
-      els.neuralVoiceStatus.textContent = isCached ? 'Ready offline' : 'Downloads once (~20–60 MB)';
+      const isCached = await isNeuralVoiceCached(settings.neuralVoiceId);
+      els.neuralVoiceStatus.textContent = isCached ? 'Ready offline (cached)' : 'Downloads once (~20–60 MB)';
       els.downloadVoiceBtn.textContent = isCached ? 'Ready' : 'Download';
       els.downloadVoiceBtn.disabled = isCached || isDownloadingVoice;
     } catch (_) {
@@ -1245,8 +1266,14 @@
     if (isDownloadingVoice) return;
     isDownloadingVoice = true;
     els.downloadVoiceBtn.disabled = true;
-    updateVoiceDownloadUI(true, 5, 'Loading Offline AI engine…');
     try {
+      const alreadyCached = await isNeuralVoiceCached(settings.neuralVoiceId);
+      if (alreadyCached) {
+        updateVoiceDownloadUI(false);
+        showToast('Voice is already downloaded and ready offline!');
+        return;
+      }
+      updateVoiceDownloadUI(true, 5, 'Loading Offline AI engine…');
       const tts = await loadVitsModule();
       await tts.download(settings.neuralVoiceId, (progress) => {
         if (progress && progress.total > 0) {
@@ -1323,23 +1350,55 @@
 
     const numSamples = Math.floor(dataSize / 2);
     const rawSamples = new Int16Array(buf, dataOffset, numSamples);
-    const threshold = 480; // ~-36 dBFS strips faint trailing breath tails cleanly
 
-    let first = 0;
-    while (first < numSamples && Math.abs(rawSamples[first]) < threshold) first++;
-    if (first >= numSamples) {
+    // Frame-based adaptive RMS energy trimming (10ms frames) ignores faint vocoder
+    // hiss or single-sample clicks that otherwise leave long trailing pauses.
+    const frameSize = Math.max(1, Math.round(sampleRate * 0.01));
+    const numFrames = Math.ceil(numSamples / frameSize);
+    const frameRms = new Float32Array(numFrames);
+    let peakRms = 0;
+
+    for (let f = 0; f < numFrames; f++) {
+      const start = f * frameSize;
+      const end = Math.min(numSamples, start + frameSize);
+      let sumSq = 0;
+      for (let i = start; i < end; i++) {
+        const s = rawSamples[i];
+        sumSq += s * s;
+      }
+      const rms = Math.sqrt(sumSq / Math.max(1, end - start));
+      frameRms[f] = rms;
+      if (rms > peakRms) peakRms = rms;
+    }
+
+    if (peakRms < 200) {
       return { samples: new Int16Array(0), sampleRate };
     }
 
-    let last = numSamples - 1;
-    while (last > first && Math.abs(rawSamples[last]) < threshold) last--;
+    const speechThreshold = Math.max(400, peakRms * 0.045);
+    let firstFrame = 0;
+    while (firstFrame < numFrames && frameRms[firstFrame] < speechThreshold) firstFrame++;
+    if (firstFrame >= numFrames) {
+      return { samples: new Int16Array(0), sampleRate };
+    }
 
-    const leadPad = Math.round(sampleRate * 0.01);
-    const tailPad = Math.round(sampleRate * 0.025);
-    const startSample = Math.max(0, first - leadPad);
-    const endSample = Math.min(numSamples, last + 1 + tailPad);
+    let lastFrame = numFrames - 1;
+    while (lastFrame > firstFrame && frameRms[lastFrame] < speechThreshold) lastFrame--;
+
+    // Keep 10ms lead and 20ms tail so final consonants are preserved without dead air
+    const startSample = Math.max(0, (firstFrame - 1) * frameSize);
+    const endSample = Math.min(numSamples, (lastFrame + 3) * frameSize);
     const trimmed = new Int16Array(endSample - startSample);
     trimmed.set(rawSamples.subarray(startSample, endSample));
+
+    // Tiny 5ms linear fade-in/out prevents splice clicks between stitched sentences
+    const fadeSamples = Math.min(Math.round(sampleRate * 0.005), Math.floor(trimmed.length / 4));
+    for (let i = 0; i < fadeSamples; i++) {
+      const gain = i / fadeSamples;
+      trimmed[i] = Math.round(trimmed[i] * gain);
+      trimmed[trimmed.length - 1 - i] = Math.round(trimmed[trimmed.length - 1 - i] * gain);
+    }
+
     return { samples: trimmed, sampleRate };
   }
 
@@ -1378,8 +1437,8 @@
   // Stitch 1 or more consecutive ready PCM sentences into one gapless WAV with exact timestamps
   function buildStitchedWav(items, page) {
     const sampleRate = items[0].pcm.sampleRate;
-    const sentenceGapSamples = Math.round(sampleRate * 0.085); // 85ms crisp pause after period
-    const paragraphGapSamples = Math.round(sampleRate * 0.17); // 170ms natural breath between paragraphs
+    const sentenceGapSamples = Math.round(sampleRate * 0.04); // 40ms tight pause after period
+    const paragraphGapSamples = Math.round(sampleRate * 0.095); // 95ms subtle breath between paragraphs
 
     let totalSamples = 0;
     const gaps = [];
@@ -1474,7 +1533,7 @@
 
   function prefetchAhead(pageIdx, sentIdx, voiceId) {
     let cursor = { pageIdx, sentIdx };
-    for (let step = 0; step < 6; step++) {
+    for (let step = 0; step < 8; step++) {
       cursor = getNextSentenceCoords(cursor.pageIdx, cursor.sentIdx);
       if (!cursor) return;
       const text = pagesData[cursor.pageIdx]?.sentences?.[cursor.sentIdx];
@@ -1484,7 +1543,7 @@
     }
   }
 
-  function collectReadyPcmBatch(pageIdx, startSentIdx, voiceId, maxSentences = 6) {
+  function collectReadyPcmBatch(pageIdx, startSentIdx, voiceId, maxSentences = 10) {
     const page = pagesData[pageIdx];
     if (!page) return [];
     const batch = [];
@@ -1570,7 +1629,7 @@
     const voiceId = settings.neuralVoiceId;
 
     // Fast path: stitch all consecutive already-prefetched sentences into one continuous WAV
-    const readyBatch = collectReadyPcmBatch(currentPageIndex, currentSentenceIndex, voiceId, 6);
+    const readyBatch = collectReadyPcmBatch(currentPageIndex, currentSentenceIndex, voiceId, 10);
     if (readyBatch.length > 0) {
       const { wavBlob, segments } = buildStitchedWav(readyBatch, page);
       playNeuralBatch(wavBlob, segments, mySession, voiceId);
@@ -1595,7 +1654,7 @@
         );
         return;
       }
-      const batch = collectReadyPcmBatch(currentPageIndex, currentSentenceIndex, voiceId, 6);
+      const batch = collectReadyPcmBatch(currentPageIndex, currentSentenceIndex, voiceId, 10);
       if (batch.length > 0) {
         const { wavBlob, segments } = buildStitchedWav(batch, page);
         playNeuralBatch(wavBlob, segments, mySession, voiceId);
@@ -2416,6 +2475,9 @@
   updateSavedDocUI();
   renderCurrentPage();
   loadSettings().then(() => {
+    if (settings.ttsEngine === 'neural') {
+      refreshNeuralVoiceStatus();
+    }
     initLibraryAndResume();
   });
 
