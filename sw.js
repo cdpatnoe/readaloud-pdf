@@ -1,10 +1,12 @@
-const CACHE_NAME = 'readaloud-pdf-v12';
+const CACHE_NAME = 'readaloud-pdf-v13';
+const VENDOR_CACHE_NAME = 'readaloud-pdf-vendor-v1';
 
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
+  './tts-worker.js',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-maskable.svg'
@@ -17,32 +19,33 @@ const EXTERNAL_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then(async (cache) => {
-      await cache.addAll(APP_SHELL_ASSETS);
-      // Best-effort cache of pinned PDF.js CDN assets for offline reading
-      await Promise.allSettled(
-        EXTERNAL_ASSETS.map((url) =>
-          fetch(url, { mode: 'cors' })
-            .then((response) => {
-              if (response.ok) {
-                return cache.put(url, response);
-              }
-              return undefined;
-            })
-            .catch(() => undefined)
+    Promise.all([
+      caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL_ASSETS)),
+      caches.open(VENDOR_CACHE_NAME).then((vendorCache) =>
+        Promise.allSettled(
+          EXTERNAL_ASSETS.map(async (url) => {
+            const existing = await vendorCache.match(url);
+            if (existing) return undefined;
+            const response = await fetch(url, { mode: 'cors' });
+            if (response.ok) {
+              return vendorCache.put(url, response);
+            }
+            return undefined;
+          })
         )
-      );
-    })
+      )
+    ])
   );
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
+  const keepCaches = new Set([CACHE_NAME, VENDOR_CACHE_NAME]);
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((key) => key !== CACHE_NAME)
+          .filter((key) => !keepCaches.has(key))
           .map((key) => caches.delete(key))
       )
     )
@@ -74,29 +77,30 @@ self.addEventListener('fetch', (event) => {
   if (isSameOrigin) {
     event.respondWith(
       fetch(request, { cache: 'no-cache' })
-        .then((response) => {
+        .then(async (response) => {
           if (response && response.ok && response.type === 'basic') {
             const clone = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+            return response;
           }
-          return response;
+          const cached = await caches.match(request);
+          return cached || response;
         })
         .catch(() => caches.match(request))
     );
     return;
   }
 
-  // Pinned third-party CDN assets (PDF.js, ONNX Runtime, Piper WASM): cache-first for fast offline use
+  // Pinned third-party CDN assets (PDF.js, ONNX Runtime, Piper WASM): cache-first in persistent vendor cache
   event.respondWith(
-    caches.match(request).then((cached) => {
+    caches.open(VENDOR_CACHE_NAME).then(async (vendorCache) => {
+      const cached = await vendorCache.match(request);
       if (cached) return cached;
-      return fetch(request).then((response) => {
-        if (response && response.ok && (response.type === 'basic' || response.type === 'cors')) {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
-        }
-        return response;
-      });
+      const response = await fetch(request);
+      if (response && response.ok && (response.type === 'basic' || response.type === 'cors')) {
+        vendorCache.put(request, response.clone());
+      }
+      return response;
     })
   );
 });

@@ -7,7 +7,7 @@
     window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
   }
 
-  const APP_VERSION = 'v2.1';
+  const APP_VERSION = 'v2.2';
   const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB client-side safety limit
   const SETTINGS_STORAGE_KEY = 'readaloud_pdf_settings_v1';
   const ACTIVE_DOC_STORAGE_KEY = 'readaloud_pdf_active_doc_v1';
@@ -15,6 +15,13 @@
   const IDB_VERSION = 1;
   const IDB_STORE = 'documents';
   const LEGACY_DOC_KEY = 'lastDocument';
+  const AUDIO_CACHE_DB_NAME = 'readaloud_pdf_audio_cache_v1';
+  const AUDIO_CACHE_DB_VERSION = 1;
+  const AUDIO_CACHE_STORE = 'clips';
+  const MAX_AUDIO_CACHE_BYTES = 120 * 1024 * 1024; // 120 MB persistent audio cache (~25-35 pages)
+  const PRIORITY_URGENT = 0;
+  const PRIORITY_PLAYHEAD = 1;
+  const PRIORITY_PRECACHE = 2;
 
   const ALLOWED_THEMES = new Set(['cream', 'yellow', 'mint', 'light', 'dark']);
   const ALLOWED_FONTS = new Set(['system', 'verdana', 'arial', 'mono']);
@@ -111,11 +118,25 @@
   let currentAudioBlobUrl = null;
   let bgAudioUnlocked = false;
   let vitsModulePromise = null;
-  let neuralPredictChain = Promise.resolve();
-  const neuralPcmCache = new Map(); // key -> { samples: Int16Array, sampleRate: number }
-  const MAX_NEURAL_CACHE = 24;
+  let ttsWorker = null;
+  let ttsWorkerReqId = 0;
+  const ttsWorkerPending = new Map(); // id -> { resolve, reject, onProgress }
+  let ttsWorkerWarmedVoiceId = null;
+  let audioCacheDbPromise = null;
+  let audioCachePruneTimer = null;
+  let synthSeq = 0;
+  let synthInFlight = false;
+  let synthInFlightKey = null;
+  const synthQueue = []; // priority queue of pending synthesis items
+  const synthPromises = new Map(); // key -> { promise, item }
+  const neuralPcmCache = new Map(); // L1 RAM LRU: key -> { samples: Int16Array, sampleRate: number }
+  const MAX_NEURAL_CACHE = 64;
   let activeAudioSegments = []; // [{ pageIdx, sentIdx, startSec, endSec }]
   let isDownloadingVoice = false;
+  let warmupTimer = null;
+  let autoPrecacheRunId = 0;
+  let manualPrecacheRunId = 0;
+  let isManualPrecaching = false;
 
   // DOM references
   const els = {
@@ -176,6 +197,12 @@
     voiceDownloadProgressWrap: document.getElementById('voiceDownloadProgressWrap'),
     voiceDownloadBar: document.getElementById('voiceDownloadBar'),
     voiceDownloadLabel: document.getElementById('voiceDownloadLabel'),
+    audioCacheStatus: document.getElementById('audioCacheStatus'),
+    precachePagesBtn: document.getElementById('precachePagesBtn'),
+    clearAudioCacheBtn: document.getElementById('clearAudioCacheBtn'),
+    audioPrecacheProgressWrap: document.getElementById('audioPrecacheProgressWrap'),
+    audioPrecacheBar: document.getElementById('audioPrecacheBar'),
+    audioPrecacheLabel: document.getElementById('audioPrecacheLabel'),
     voiceSelect: document.getElementById('voiceSelect'),
     prevSentBtn: document.getElementById('prevSentBtn'),
     playPauseBtn: document.getElementById('playPauseBtn'),
@@ -528,6 +555,7 @@
         record.pagesData.length > 0
       ) {
         stopSpeech();
+        resetPrecacheForDocumentChange();
         hideError();
         activeDocId = id;
         docTitle = record.title.slice(0, 200);
@@ -561,6 +589,7 @@
       db.close();
     } catch (_) {}
 
+    deleteAudioCacheForDoc(id).catch(() => {});
     pendingDeleteId = null;
     await refreshLibraryIndex();
 
@@ -615,6 +644,7 @@
 
   function loadSampleGuide(showNotice = true) {
     stopSpeech();
+    resetPrecacheForDocumentChange();
     hideError();
     activeDocId = null;
     docTitle = SAMPLE_DOC.title;
@@ -805,8 +835,12 @@
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && isPlaying && !isPaused) {
-      acquireWakeLock();
+    if (document.visibilityState === 'visible') {
+      if (isPlaying && !isPaused) {
+        acquireWakeLock();
+      } else if (settings.ttsEngine === 'neural') {
+        scheduleNeuralWarmupAndPrecache(500);
+      }
     }
   });
 
@@ -1082,6 +1116,9 @@
     highlightActiveSentence(false);
     updateProgressUI();
     updateMediaSession();
+    if (settings.ttsEngine === 'neural') {
+      scheduleNeuralWarmupAndPrecache(350);
+    }
   }
 
   function highlightActiveSentence(shouldScroll = true) {
@@ -1221,12 +1258,386 @@
     return vitsModulePromise;
   }
 
+  // --- Dedicated Neural TTS Worker Bridge ---
+  let ttsWorkerEverSucceeded = false;
+  let ttsWorkerDisabled = false;
+
+  function resetTtsWorker(errorMsg, isFatalStartup = false) {
+    if (ttsWorker) {
+      try { ttsWorker.terminate(); } catch (_) {}
+      ttsWorker = null;
+    }
+    ttsWorkerWarmedVoiceId = null;
+    if (isFatalStartup && !ttsWorkerEverSucceeded) {
+      ttsWorkerDisabled = true;
+    }
+    const err = new Error(errorMsg || 'Offline AI voice worker restarted');
+    for (const [, entry] of ttsWorkerPending) {
+      entry.reject(err);
+    }
+    ttsWorkerPending.clear();
+  }
+
+  function getTtsWorker() {
+    if (ttsWorkerDisabled || typeof Worker !== 'function') return null;
+    if (!ttsWorker) {
+      try {
+        ttsWorker = new Worker('./tts-worker.js', { type: 'module' });
+        ttsWorker.addEventListener('message', (event) => {
+          const msg = event.data;
+          if (!msg || typeof msg.id !== 'number') return;
+          const pending = ttsWorkerPending.get(msg.id);
+          if (!pending) return;
+          if (msg.type === 'progress') {
+            if (typeof pending.onProgress === 'function') {
+              pending.onProgress(msg);
+            }
+            return;
+          }
+          ttsWorkerPending.delete(msg.id);
+          if (msg.type === 'error') {
+            pending.reject(new Error(msg.message || 'Offline AI voice error'));
+          } else {
+            ttsWorkerEverSucceeded = true;
+            pending.resolve(msg);
+          }
+        });
+        ttsWorker.addEventListener('error', (e) => {
+          const reason = e && e.message ? e.message : 'Worker crashed';
+          resetTtsWorker(reason, true);
+        });
+      } catch (_) {
+        ttsWorker = null;
+        ttsWorkerDisabled = true;
+        return null;
+      }
+    }
+    return ttsWorker;
+  }
+
+  function callTtsWorker(payload, onProgress) {
+    const worker = getTtsWorker();
+    if (!worker) {
+      return Promise.reject(new Error('Web Workers unavailable'));
+    }
+    const id = ++ttsWorkerReqId;
+    return new Promise((resolve, reject) => {
+      ttsWorkerPending.set(id, { resolve, reject, onProgress });
+      worker.postMessage({ ...payload, id });
+    });
+  }
+
+  // --- Persistent On-Device Audio Cache (L2 IndexedDB + L1 RAM LRU) ---
+  function hashText64(str) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str.charCodeAt(i);
+      h1 ^= ch;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= ch + ((h1 >>> 16) & 0xff);
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    return ((h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0'));
+  }
+
+  function getNeuralCacheKey(voiceId, text) {
+    const clean = String(text || '').trim();
+    return `${voiceId}::${hashText64(clean)}_${clean.length}`;
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function openAudioCacheDb() {
+    if (!audioCacheDbPromise) {
+      audioCacheDbPromise = new Promise((resolve, reject) => {
+        if (!('indexedDB' in window)) {
+          reject(new Error('IndexedDB unavailable'));
+          return;
+        }
+        const req = indexedDB.open(AUDIO_CACHE_DB_NAME, AUDIO_CACHE_DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(AUDIO_CACHE_STORE)) {
+            const store = db.createObjectStore(AUDIO_CACHE_STORE, { keyPath: 'key' });
+            store.createIndex('lastUsedAt', 'lastUsedAt', { unique: false });
+            store.createIndex('docId', 'docId', { unique: false });
+            store.createIndex('voiceId', 'voiceId', { unique: false });
+          }
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => {
+            db.close();
+            audioCacheDbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          audioCacheDbPromise = null;
+          reject(req.error || new Error('Failed to open audio cache DB'));
+        };
+      });
+    }
+    return audioCacheDbPromise;
+  }
+
+  function getNeuralPcmCache(key) {
+    if (!neuralPcmCache.has(key)) return null;
+    const val = neuralPcmCache.get(key);
+    neuralPcmCache.delete(key);
+    neuralPcmCache.set(key, val);
+    return val;
+  }
+
+  function putNeuralPcmCache(key, pcmObj) {
+    if (neuralPcmCache.has(key)) {
+      neuralPcmCache.delete(key);
+    }
+    neuralPcmCache.set(key, pcmObj);
+    while (neuralPcmCache.size > MAX_NEURAL_CACHE) {
+      const oldestKey = neuralPcmCache.keys().next().value;
+      neuralPcmCache.delete(oldestKey);
+    }
+  }
+
+  async function getAudioCacheEntry(key) {
+    try {
+      const db = await openAudioCacheDb();
+      const rec = await new Promise((resolve, reject) => {
+        const tx = db.transaction(AUDIO_CACHE_STORE, 'readonly');
+        const req = tx.objectStore(AUDIO_CACHE_STORE).get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+      if (!rec || !rec.pcmBuffer || !rec.sampleRate) return null;
+      const samples = new Int16Array(rec.pcmBuffer);
+      // Touch LRU timestamp periodically (> 2 min stale) without blocking caller
+      if (Date.now() - (Number(rec.lastUsedAt) || 0) > 120000) {
+        try {
+          const tx = db.transaction(AUDIO_CACHE_STORE, 'readwrite');
+          rec.lastUsedAt = Date.now();
+          tx.objectStore(AUDIO_CACHE_STORE).put(rec);
+        } catch (_) {}
+      }
+      return { samples, sampleRate: rec.sampleRate };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function putAudioCacheEntry(key, voiceId, docId, pcmObj) {
+    if (!pcmObj || !pcmObj.samples || !pcmObj.sampleRate) return;
+    try {
+      const db = await openAudioCacheDb();
+      const s = pcmObj.samples;
+      const pcmBuffer = s.buffer.slice(s.byteOffset, s.byteOffset + s.byteLength);
+      const record = {
+        key,
+        voiceId,
+        docId: docId || 'sample',
+        sampleRate: pcmObj.sampleRate,
+        pcmBuffer,
+        byteLength: pcmBuffer.byteLength,
+        lastUsedAt: Date.now()
+      };
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(AUDIO_CACHE_STORE, 'readwrite');
+        tx.objectStore(AUDIO_CACHE_STORE).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      scheduleAudioCachePrune();
+    } catch (_) {
+      // Non-fatal if storage quota is full or blocked
+    }
+  }
+
+  function scheduleAudioCachePrune() {
+    if (audioCachePruneTimer) return;
+    audioCachePruneTimer = setTimeout(() => {
+      audioCachePruneTimer = null;
+      pruneAudioCacheIfNeeded().catch(() => {});
+    }, 3000);
+  }
+
+  async function pruneAudioCacheIfNeeded() {
+    try {
+      const db = await openAudioCacheDb();
+      const entries = await new Promise((resolve, reject) => {
+        const tx = db.transaction(AUDIO_CACHE_STORE, 'readonly');
+        const idx = tx.objectStore(AUDIO_CACHE_STORE).index('lastUsedAt');
+        const list = [];
+        const req = idx.openCursor();
+        req.onsuccess = (e) => {
+          const cursor = e.target.result;
+          if (!cursor) {
+            resolve(list);
+            return;
+          }
+          const val = cursor.value;
+          list.push({ key: val.key, byteLength: Number(val.byteLength) || 0 });
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error);
+      });
+
+      let totalBytes = entries.reduce((sum, e) => sum + e.byteLength, 0);
+      if (totalBytes <= MAX_AUDIO_CACHE_BYTES) return;
+
+      const targetBytes = Math.floor(MAX_AUDIO_CACHE_BYTES * 0.85);
+      const keysToDelete = [];
+      for (const entry of entries) {
+        if (totalBytes <= targetBytes) break;
+        keysToDelete.push(entry.key);
+        totalBytes -= entry.byteLength;
+      }
+
+      if (keysToDelete.length > 0) {
+        await new Promise((resolve) => {
+          const tx = db.transaction(AUDIO_CACHE_STORE, 'readwrite');
+          const store = tx.objectStore(AUDIO_CACHE_STORE);
+          for (const k of keysToDelete) {
+            store.delete(k);
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      }
+    } catch (_) {}
+  }
+
+  async function hydratePageAudioFromDb(pageIdx, voiceId) {
+    const page = pagesData[pageIdx];
+    if (!page || !Array.isArray(page.sentences) || page.sentences.length === 0) return 0;
+
+    const missingKeys = [];
+    for (const sentence of page.sentences) {
+      const key = getNeuralCacheKey(voiceId, sentence);
+      if (!neuralPcmCache.has(key)) {
+        missingKeys.push(key);
+      }
+    }
+    if (missingKeys.length === 0) return page.sentences.length;
+
+    try {
+      const db = await openAudioCacheDb();
+      await new Promise((resolve) => {
+        const tx = db.transaction(AUDIO_CACHE_STORE, 'readonly');
+        const store = tx.objectStore(AUDIO_CACHE_STORE);
+        let remaining = missingKeys.length;
+        for (const key of missingKeys) {
+          const req = store.get(key);
+          req.onsuccess = () => {
+            const rec = req.result;
+            if (rec && rec.pcmBuffer && rec.sampleRate) {
+              putNeuralPcmCache(key, {
+                samples: new Int16Array(rec.pcmBuffer),
+                sampleRate: rec.sampleRate
+              });
+            }
+            remaining--;
+            if (remaining === 0) resolve();
+          };
+          req.onerror = () => {
+            remaining--;
+            if (remaining === 0) resolve();
+          };
+        }
+        tx.onerror = () => resolve();
+      });
+    } catch (_) {}
+
+    let readyCount = 0;
+    for (const sentence of page.sentences) {
+      if (neuralPcmCache.has(getNeuralCacheKey(voiceId, sentence))) {
+        readyCount++;
+      }
+    }
+    return readyCount;
+  }
+
+  async function deleteAudioCacheForDoc(docId) {
+    if (!docId) return;
+    try {
+      const db = await openAudioCacheDb();
+      await new Promise((resolve) => {
+        const tx = db.transaction(AUDIO_CACHE_STORE, 'readwrite');
+        const idx = tx.objectStore(AUDIO_CACHE_STORE).index('docId');
+        const req = idx.openCursor(IDBKeyRange.only(docId));
+        req.onsuccess = (e) => {
+          const cursor = e.target.result;
+          if (!cursor) return;
+          cursor.delete();
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch (_) {}
+    refreshAudioCacheUI();
+  }
+
+  async function getAudioCacheStats() {
+    try {
+      const db = await openAudioCacheDb();
+      return await new Promise((resolve) => {
+        const tx = db.transaction(AUDIO_CACHE_STORE, 'readonly');
+        const store = tx.objectStore(AUDIO_CACHE_STORE);
+        let clipCount = 0;
+        let totalBytes = 0;
+        const req = store.openCursor();
+        req.onsuccess = (e) => {
+          const cursor = e.target.result;
+          if (!cursor) {
+            resolve({ clipCount, totalBytes });
+            return;
+          }
+          clipCount++;
+          totalBytes += Number(cursor.value?.byteLength) || 0;
+          cursor.continue();
+        };
+        req.onerror = () => resolve({ clipCount: 0, totalBytes: 0 });
+      });
+    } catch (_) {
+      return { clipCount: 0, totalBytes: 0 };
+    }
+  }
+
+  async function clearAllAudioCache() {
+    cancelManualPrecache();
+    clearBackgroundSynthQueue(PRIORITY_PLAYHEAD);
+    neuralPcmCache.clear();
+    try {
+      const db = await openAudioCacheDb();
+      await new Promise((resolve) => {
+        const tx = db.transaction(AUDIO_CACHE_STORE, 'readwrite');
+        tx.objectStore(AUDIO_CACHE_STORE).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch (_) {}
+    await refreshAudioCacheUI();
+    showToast('Cleared pre-cached audio (AI voice model kept).');
+  }
+
   // Check OPFS directly for the exact .onnx and .onnx.json files mapped by PATH_MAP[voiceId].
   // Works reliably for both built-in Piper voices and custom models (e.g. SPICOR en_IN).
   async function isNeuralVoiceCached(voiceId) {
     try {
       if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
         return false;
+      }
+      if (getTtsWorker()) {
+        try {
+          const res = await callTtsWorker({ type: 'checkCached', voiceId });
+          if (res && typeof res.cached === 'boolean') return res.cached;
+        } catch (_) {}
       }
       const tts = await loadVitsModule();
       const relPath = tts && tts.PATH_MAP ? tts.PATH_MAP[voiceId] : null;
@@ -1248,13 +1659,59 @@
     if (settings.ttsEngine !== 'neural') return;
     try {
       const isCached = await isNeuralVoiceCached(settings.neuralVoiceId);
-      els.neuralVoiceStatus.textContent = isCached ? 'Ready offline (cached)' : 'Downloads once (~20–60 MB)';
+      const isWarm = isCached && ttsWorkerWarmedVoiceId === settings.neuralVoiceId;
+      els.neuralVoiceStatus.textContent = isWarm
+        ? 'Ready & warm (instant)'
+        : isCached
+          ? 'Ready offline (cached)'
+          : 'Downloads once (~20–60 MB)';
       els.downloadVoiceBtn.textContent = isCached ? 'Ready' : 'Download';
       els.downloadVoiceBtn.disabled = isCached || isDownloadingVoice;
     } catch (_) {
       els.neuralVoiceStatus.textContent = 'Connect once to download';
       els.downloadVoiceBtn.textContent = 'Download';
       els.downloadVoiceBtn.disabled = isDownloadingVoice;
+    }
+    refreshAudioCacheUI();
+  }
+
+  function getPrecacheButtonLabel() {
+    const remaining = Math.max(1, Math.min(5, pagesData.length - currentPageIndex));
+    return remaining === 1 ? 'Pre-cache this page' : `Pre-cache ${remaining} pages`;
+  }
+
+  function resetPrecacheForDocumentChange() {
+    cancelAutoPrecache();
+    cancelManualPrecache();
+    clearBackgroundSynthQueue(PRIORITY_PLAYHEAD, true);
+  }
+
+  async function refreshAudioCacheUI() {
+    if (!els.audioCacheStatus || settings.ttsEngine !== 'neural') return;
+    const voiceId = settings.neuralVoiceId;
+    const page = pagesData[currentPageIndex] || { sentences: [] };
+    const totalOnPage = page.sentences.length;
+    if (totalOnPage > 0) {
+      await hydratePageAudioFromDb(currentPageIndex, voiceId);
+    }
+    let readyOnPage = 0;
+    for (const s of page.sentences) {
+      if (neuralPcmCache.has(getNeuralCacheKey(voiceId, s))) {
+        readyOnPage++;
+      }
+    }
+    const stats = await getAudioCacheStats();
+    const sizeNote = stats.totalBytes > 0 ? ` · ${formatBytes(stats.totalBytes)} saved` : '';
+    if (totalOnPage > 0) {
+      els.audioCacheStatus.textContent = `Page ${currentPageIndex + 1}: ${readyOnPage}/${totalOnPage} ready${sizeNote}`;
+    } else {
+      els.audioCacheStatus.textContent = stats.totalBytes > 0 ? `${formatBytes(stats.totalBytes)} cached` : 'Auto-caches as you read';
+    }
+    if (els.precachePagesBtn && !isManualPrecaching) {
+      els.precachePagesBtn.textContent = getPrecacheButtonLabel();
+    }
+    if (els.clearAudioCacheBtn) {
+      els.clearAudioCacheBtn.disabled = stats.clipCount === 0 && neuralPcmCache.size === 0;
     }
   }
 
@@ -1266,27 +1723,58 @@
     }
   }
 
+  function updateAudioPrecacheUI(visible, pct = 0, label = '') {
+    if (!els.audioPrecacheProgressWrap) return;
+    els.audioPrecacheProgressWrap.classList.toggle('hidden', !visible);
+    if (visible) {
+      els.audioPrecacheBar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+      els.audioPrecacheLabel.textContent = label;
+    }
+  }
+
+  async function downloadVoiceModel(voiceId, onProgress) {
+    if (getTtsWorker()) {
+      try {
+        await callTtsWorker({ type: 'download', voiceId }, onProgress);
+        ttsWorkerWarmedVoiceId = voiceId;
+        return;
+      } catch (err) {
+        if (!ttsWorkerDisabled) throw err;
+      }
+    }
+    const tts = await loadVitsModule();
+    await tts.download(voiceId, (progress) => {
+      if (typeof onProgress === 'function' && progress && progress.total > 0) {
+        const pct = Math.round((progress.loaded * 100) / progress.total);
+        onProgress({ stage: 'downloading', detail: `Downloading voice… ${pct}%`, pct });
+      }
+    });
+  }
+
   async function downloadSelectedNeuralVoice() {
     if (isDownloadingVoice) return;
     isDownloadingVoice = true;
     els.downloadVoiceBtn.disabled = true;
+    const voiceId = settings.neuralVoiceId;
     try {
-      const alreadyCached = await isNeuralVoiceCached(settings.neuralVoiceId);
+      const alreadyCached = await isNeuralVoiceCached(voiceId);
       if (alreadyCached) {
         updateVoiceDownloadUI(false);
         showToast('Voice is already downloaded and ready offline!');
+        scheduleNeuralWarmupAndPrecache(0);
         return;
       }
       updateVoiceDownloadUI(true, 5, 'Loading Offline AI engine…');
-      const tts = await loadVitsModule();
-      await tts.download(settings.neuralVoiceId, (progress) => {
-        if (progress && progress.total > 0) {
-          const pct = Math.round((progress.loaded * 100) / progress.total);
-          updateVoiceDownloadUI(true, pct, `Downloading voice… ${pct}%`);
+      await downloadVoiceModel(voiceId, (prog) => {
+        if (prog.stage === 'downloading' && typeof prog.pct === 'number') {
+          updateVoiceDownloadUI(true, prog.pct, `Downloading voice… ${prog.pct}%`);
+        } else if (prog.detail) {
+          updateVoiceDownloadUI(true, 96, prog.detail);
         }
       });
       updateVoiceDownloadUI(false);
-      showToast('Offline AI voice ready for screen-off reading!');
+      showToast('Offline AI voice ready! Pre-caching page audio…');
+      scheduleNeuralWarmupAndPrecache(0);
     } catch (_) {
       updateVoiceDownloadUI(false);
       showError(
@@ -1299,22 +1787,7 @@
     }
   }
 
-  function getNeuralCacheKey(voiceId, text) {
-    return `${voiceId}::${text}`;
-  }
-
-  function putNeuralPcmCache(key, pcmObj) {
-    if (neuralPcmCache.has(key)) {
-      neuralPcmCache.delete(key);
-    }
-    neuralPcmCache.set(key, pcmObj);
-    while (neuralPcmCache.size > MAX_NEURAL_CACHE) {
-      const oldestKey = neuralPcmCache.keys().next().value;
-      neuralPcmCache.delete(oldestKey);
-    }
-  }
-
-  // Decode 16-bit mono PCM from Piper WAV and aggressively trim leading/trailing silence
+  // Decode 16-bit mono PCM from Piper WAV and aggressively trim leading/trailing silence (fallback path)
   async function extractTrimmedPcm(wavBlob) {
     const buf = await wavBlob.arrayBuffer();
     if (buf.byteLength <= 44) return null;
@@ -1355,8 +1828,6 @@
     const numSamples = Math.floor(dataSize / 2);
     const rawSamples = new Int16Array(buf, dataOffset, numSamples);
 
-    // Frame-based adaptive RMS energy trimming (10ms frames) ignores faint vocoder
-    // hiss or single-sample clicks that otherwise leave long trailing pauses.
     const frameSize = Math.max(1, Math.round(sampleRate * 0.01));
     const numFrames = Math.ceil(numSamples / frameSize);
     const frameRms = new Float32Array(numFrames);
@@ -1389,13 +1860,11 @@
     let lastFrame = numFrames - 1;
     while (lastFrame > firstFrame && frameRms[lastFrame] < speechThreshold) lastFrame--;
 
-    // Keep 10ms lead and 20ms tail so final consonants are preserved without dead air
     const startSample = Math.max(0, (firstFrame - 1) * frameSize);
     const endSample = Math.min(numSamples, (lastFrame + 3) * frameSize);
     const trimmed = new Int16Array(endSample - startSample);
     trimmed.set(rawSamples.subarray(startSample, endSample));
 
-    // Tiny 5ms linear fade-in/out prevents splice clicks between stitched sentences
     const fadeSamples = Math.min(Math.round(sampleRate * 0.005), Math.floor(trimmed.length / 4));
     for (let i = 0; i < fadeSamples; i++) {
       const gain = i / fadeSamples;
@@ -1480,44 +1949,351 @@
     };
   }
 
-  function synthesizeNeuralSentencePcm(text, voiceId, showProgress) {
+  // --- Priority Synthesis Scheduler (Urgent playback ALWAYS jumps ahead of background pre-cache) ---
+  function sortSynthQueue() {
+    synthQueue.sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.seq - b.seq));
+  }
+
+  function clearBackgroundSynthQueue(minPriority = PRIORITY_PLAYHEAD, includeManual = false) {
+    for (let i = synthQueue.length - 1; i >= 0; i--) {
+      if (synthQueue[i].priority >= minPriority && (includeManual || !synthQueue[i].isManual)) {
+        const removed = synthQueue.splice(i, 1)[0];
+        synthPromises.delete(removed.key);
+        removed.resolve(null);
+      }
+    }
+  }
+
+  async function runSingleSynthesisInWorkerOrFallback(item) {
+    const { text, voiceId, allowDownload } = item;
+    if (getTtsWorker()) {
+      try {
+        const res = await callTtsWorker(
+          { type: 'synthesize', text, voiceId, allowDownload },
+          (prog) => {
+            if (typeof item.onProgress === 'function') {
+              item.onProgress(prog);
+            }
+          }
+        );
+        ttsWorkerWarmedVoiceId = voiceId;
+        return {
+          samples: new Int16Array(res.pcmBuffer),
+          sampleRate: res.sampleRate
+        };
+      } catch (err) {
+        if (!ttsWorkerDisabled) throw err;
+      }
+    }
+
+    // Fallback path if Web Workers are unavailable or failed to initialize
+    const tts = await loadVitsModule();
+    const rawWavBlob = await tts.predict(
+      { text, voiceId },
+      (progress) => {
+        if (typeof item.onProgress === 'function' && progress && progress.total > 0) {
+          const pct = Math.round((progress.loaded * 100) / progress.total);
+          item.onProgress({ stage: 'downloading', detail: `Downloading offline voice… ${pct}%`, pct });
+        }
+      }
+    );
+    const pcmObj = await extractTrimmedPcm(rawWavBlob);
+    return pcmObj || { rawBlob: rawWavBlob };
+  }
+
+  function drainSynthQueue() {
+    if (synthInFlight || synthQueue.length === 0) return;
+    sortSynthQueue();
+    const item = synthQueue.shift();
+    if (!item) return;
+
+    // Fast re-check in case L1 was populated while waiting
+    if (neuralPcmCache.has(item.key)) {
+      synthPromises.delete(item.key);
+      item.resolve(neuralPcmCache.get(item.key));
+      drainSynthQueue();
+      return;
+    }
+
+    synthInFlight = true;
+    synthInFlightKey = item.key;
+
+    (async () => {
+      try {
+        // Check L2 IndexedDB before running ONNX inference
+        const dbHit = await getAudioCacheEntry(item.key);
+        if (dbHit) {
+          putNeuralPcmCache(item.key, dbHit);
+          item.resolve(dbHit);
+          return;
+        }
+
+        const pcmObj = await runSingleSynthesisInWorkerOrFallback(item);
+        if (pcmObj && pcmObj.samples) {
+          putNeuralPcmCache(item.key, pcmObj);
+          putAudioCacheEntry(item.key, item.voiceId, item.docId, pcmObj).catch(() => {});
+        }
+        item.resolve(pcmObj);
+      } catch (err) {
+        item.reject(err);
+      } finally {
+        synthPromises.delete(item.key);
+        synthInFlight = false;
+        synthInFlightKey = null;
+        if (!els.settingsModal.classList.contains('hidden')) {
+          refreshAudioCacheUI();
+        }
+        drainSynthQueue();
+      }
+    })();
+  }
+
+  function synthesizeNeuralSentencePcm(text, voiceId, options = {}) {
     const cleanText = String(text || '').trim();
     const key = getNeuralCacheKey(voiceId, cleanText);
     if (neuralPcmCache.has(key)) {
       return Promise.resolve(neuralPcmCache.get(key));
     }
 
-    const task = neuralPredictChain.then(async () => {
-      if (neuralPcmCache.has(key)) {
-        return neuralPcmCache.get(key);
-      }
-      const tts = await loadVitsModule();
-      const rawWavBlob = await tts.predict(
-        { text: cleanText, voiceId },
-        (progress) => {
-          if (showProgress && progress && progress.total > 0) {
-            const pct = Math.round((progress.loaded * 100) / progress.total);
-            showStatus(`Downloading offline voice… ${pct}%`);
-            updateVoiceDownloadUI(true, pct, `Downloading voice… ${pct}%`);
-          }
+    const priority = typeof options.priority === 'number' ? options.priority : PRIORITY_PRECACHE;
+    const allowDownload = options.allowDownload !== false;
+    const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+    const docId = options.docId || activeDocId || 'sample';
+
+    const existing = synthPromises.get(key);
+    if (existing) {
+      // Promote priority immediately if an urgent playback request needs an already-queued sentence!
+      if (priority < existing.item.priority) {
+        existing.item.priority = priority;
+        if (allowDownload) existing.item.allowDownload = true;
+        if (onProgress) existing.item.onProgress = onProgress;
+        if (synthInFlightKey !== key) {
+          sortSynthQueue();
         }
-      );
-      const pcmObj = await extractTrimmedPcm(rawWavBlob);
-      if (showProgress) {
-        hideStatus();
-        updateVoiceDownloadUI(false);
-        refreshNeuralVoiceStatus();
+      } else if (onProgress && !existing.item.onProgress) {
+        existing.item.onProgress = onProgress;
       }
-      if (pcmObj) {
-        putNeuralPcmCache(key, pcmObj);
-        return pcmObj;
-      }
-      return { rawBlob: rawWavBlob };
+      return existing.promise;
+    }
+
+    let resolveFn;
+    let rejectFn;
+    const promise = new Promise((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
     });
 
-    // Keep chain alive even if one synthesis fails
-    neuralPredictChain = task.catch(() => undefined);
-    return task;
+    const item = {
+      key,
+      text: cleanText,
+      voiceId,
+      docId,
+      priority,
+      allowDownload,
+      isManual: Boolean(options.isManual),
+      onProgress,
+      seq: ++synthSeq,
+      resolve: resolveFn,
+      reject: rejectFn
+    };
+
+    synthPromises.set(key, { promise, item });
+    synthQueue.push(item);
+    drainSynthQueue();
+    return promise;
+  }
+
+  // --- Proactive Background Warmup + Auto Page Pre-Caching ---
+  function cancelAutoPrecache() {
+    autoPrecacheRunId++;
+    clearTimeout(warmupTimer);
+    warmupTimer = null;
+  }
+
+  function cancelManualPrecache() {
+    if (!isManualPrecaching) return;
+    manualPrecacheRunId++;
+    isManualPrecaching = false;
+    clearBackgroundSynthQueue(PRIORITY_PRECACHE, true);
+    updateAudioPrecacheUI(false);
+    if (els.precachePagesBtn) {
+      els.precachePagesBtn.textContent = getPrecacheButtonLabel();
+    }
+    refreshAudioCacheUI();
+  }
+
+  function scheduleNeuralWarmupAndPrecache(delayMs = 300) {
+    if (settings.ttsEngine !== 'neural') return;
+    cancelAutoPrecache();
+    const runId = ++autoPrecacheRunId;
+    const targetPage = currentPageIndex;
+    const targetSent = currentSentenceIndex;
+    const voiceId = settings.neuralVoiceId;
+    const docId = activeDocId || 'sample';
+
+    warmupTimer = setTimeout(() => {
+      warmupTimer = null;
+      runAutoWarmupAndPrecache(runId, targetPage, targetSent, voiceId, docId).catch(() => {});
+    }, delayMs);
+  }
+
+  async function runAutoWarmupAndPrecache(runId, pageIdx, startSentIdx, voiceId, docId) {
+    if (runId !== autoPrecacheRunId || settings.ttsEngine !== 'neural') return;
+
+    // 1. Hydrate any already-cached clips for this page from IndexedDB into L1 RAM (~5-10ms)
+    await hydratePageAudioFromDb(pageIdx, voiceId);
+    if (runId !== autoPrecacheRunId) return;
+    refreshAudioCacheUI();
+
+    // 2. Only warm up & pre-synthesize if the selected voice model is ALREADY downloaded in OPFS
+    // (never auto-download a 20-60 MB model in the background unprompted)
+    const voiceDownloaded = await isNeuralVoiceCached(voiceId);
+    if (runId !== autoPrecacheRunId || !voiceDownloaded) return;
+
+    // 3. Warm up persistent ONNX InferenceSession off the main thread
+    if (getTtsWorker() && ttsWorkerWarmedVoiceId !== voiceId) {
+      try {
+        const warmRes = await callTtsWorker({ type: 'warmup', voiceId, allowDownload: false });
+        if (warmRes && warmRes.warmed) {
+          ttsWorkerWarmedVoiceId = voiceId;
+          refreshNeuralVoiceStatus();
+        }
+      } catch (_) {
+        return;
+      }
+    }
+    if (runId !== autoPrecacheRunId || settings.ttsEngine !== 'neural') return;
+    if (document.visibilityState === 'hidden' && !isPlaying) return;
+
+    // 4. Gently pre-synthesize the current page (from current sentence forward) + start of next page
+    const targets = [];
+    const page = pagesData[pageIdx];
+    if (page && Array.isArray(page.sentences)) {
+      for (let i = Math.max(0, startSentIdx); i < page.sentences.length; i++) {
+        targets.push(page.sentences[i]);
+      }
+    }
+    if (settings.autoNextPage && pageIdx + 1 < pagesData.length) {
+      const nextPage = pagesData[pageIdx + 1];
+      if (nextPage && Array.isArray(nextPage.sentences)) {
+        for (let i = 0; i < Math.min(4, nextPage.sentences.length); i++) {
+          targets.push(nextPage.sentences[i]);
+        }
+      }
+    }
+
+    for (const sentence of targets) {
+      if (runId !== autoPrecacheRunId || settings.ttsEngine !== 'neural') return;
+      if (settings.neuralVoiceId !== voiceId) return;
+      if (document.visibilityState === 'hidden' && !isPlaying) return;
+      const key = getNeuralCacheKey(voiceId, sentence);
+      if (neuralPcmCache.has(key)) continue;
+      try {
+        await synthesizeNeuralSentencePcm(sentence, voiceId, {
+          priority: PRIORITY_PRECACHE,
+          allowDownload: false,
+          docId
+        });
+      } catch (_) {
+        break;
+      }
+    }
+    refreshAudioCacheUI();
+  }
+
+  async function toggleManualMultiPagePrecache() {
+    if (isManualPrecaching) {
+      cancelManualPrecache();
+      showToast('Stopped audio pre-caching.');
+      return;
+    }
+
+    const voiceId = settings.neuralVoiceId;
+    const docId = activeDocId || 'sample';
+    const startPage = currentPageIndex;
+    const endPage = Math.min(pagesData.length - 1, startPage + 4); // up to 5 pages
+
+    const work = [];
+    for (let p = startPage; p <= endPage; p++) {
+      const page = pagesData[p];
+      if (!page || !Array.isArray(page.sentences)) continue;
+      const firstSent = p === startPage ? currentSentenceIndex : 0;
+      for (let s = firstSent; s < page.sentences.length; s++) {
+        work.push({ pageIdx: p, text: page.sentences[s] });
+      }
+    }
+    if (work.length === 0) {
+      showToast('No text to pre-cache.');
+      return;
+    }
+
+    isManualPrecaching = true;
+    const myRun = ++manualPrecacheRunId;
+    if (els.precachePagesBtn) {
+      els.precachePagesBtn.textContent = 'Stop caching';
+    }
+    updateAudioPrecacheUI(true, 2, 'Warming up AI voice…');
+
+    try {
+      const voiceReady = await isNeuralVoiceCached(voiceId);
+      if (!voiceReady) {
+        updateAudioPrecacheUI(true, 4, 'Downloading AI voice first…');
+        await downloadVoiceModel(voiceId, (prog) => {
+          if (myRun !== manualPrecacheRunId) return;
+          if (prog.stage === 'downloading' && typeof prog.pct === 'number') {
+            updateAudioPrecacheUI(true, prog.pct, `Downloading voice… ${prog.pct}%`);
+          }
+        });
+        refreshNeuralVoiceStatus();
+      }
+
+      let done = 0;
+      for (const entry of work) {
+        if (myRun !== manualPrecacheRunId || !isManualPrecaching) return;
+        const pct = Math.max(2, Math.round((done * 100) / work.length));
+        updateAudioPrecacheUI(
+          true,
+          pct,
+          `Caching page ${entry.pageIdx + 1} (${done}/${work.length} sentences)…`
+        );
+        const key = getNeuralCacheKey(voiceId, entry.text);
+        if (!neuralPcmCache.has(key)) {
+          const dbHit = await getAudioCacheEntry(key);
+          if (dbHit) {
+            putNeuralPcmCache(key, dbHit);
+          } else {
+            await synthesizeNeuralSentencePcm(entry.text, voiceId, {
+              priority: PRIORITY_PRECACHE,
+              allowDownload: true,
+              isManual: true,
+              docId
+            });
+          }
+        }
+        done++;
+      }
+
+      if (myRun === manualPrecacheRunId) {
+        updateAudioPrecacheUI(true, 100, `Cached ${endPage - startPage + 1} page${endPage === startPage ? '' : 's'}!`);
+        showToast(`Pre-cached audio for pages ${startPage + 1}–${endPage + 1}!`);
+        setTimeout(() => {
+          if (myRun === manualPrecacheRunId) updateAudioPrecacheUI(false);
+        }, 1800);
+      }
+    } catch (_) {
+      if (myRun === manualPrecacheRunId) {
+        updateAudioPrecacheUI(false);
+        showToast('Could not finish pre-caching audio.');
+      }
+    } finally {
+      if (myRun === manualPrecacheRunId) {
+        isManualPrecaching = false;
+        if (els.precachePagesBtn) {
+          els.precachePagesBtn.textContent = getPrecacheButtonLabel();
+        }
+        refreshAudioCacheUI();
+      }
+    }
   }
 
   function getNextSentenceCoords(pageIdx, sentIdx) {
@@ -1537,12 +2313,17 @@
 
   function prefetchAhead(pageIdx, sentIdx, voiceId) {
     let cursor = { pageIdx, sentIdx };
-    for (let step = 0; step < 8; step++) {
+    const docId = activeDocId || 'sample';
+    for (let step = 0; step < 10; step++) {
       cursor = getNextSentenceCoords(cursor.pageIdx, cursor.sentIdx);
       if (!cursor) return;
       const text = pagesData[cursor.pageIdx]?.sentences?.[cursor.sentIdx];
       if (text) {
-        synthesizeNeuralSentencePcm(text, voiceId, false).catch(() => {});
+        synthesizeNeuralSentencePcm(text, voiceId, {
+          priority: step < 4 ? PRIORITY_PLAYHEAD : PRIORITY_PRECACHE,
+          allowDownload: true,
+          docId
+        }).catch(() => {});
       }
     }
   }
@@ -1552,9 +2333,8 @@
     if (!page) return [];
     const batch = [];
     for (let i = startSentIdx; i < page.sentences.length && batch.length < maxSentences; i++) {
-      const key = getNeuralCacheKey(voiceId, page.sentences[i].trim());
-      if (!neuralPcmCache.has(key)) break;
-      const pcm = neuralPcmCache.get(key);
+      const key = getNeuralCacheKey(voiceId, page.sentences[i]);
+      const pcm = getNeuralPcmCache(key);
       if (!pcm || !pcm.samples) break;
       if (batch.length > 0 && pcm.sampleRate !== batch[0].pcm.sampleRate) break;
       batch.push({ pageIdx, sentIdx: i, pcm });
@@ -1610,7 +2390,7 @@
       showToast('Audio playback error. Tap Read to try again.');
     };
 
-    // Pre-generate up to 6 sentences ahead of the end of this stitched batch
+    // Pre-generate up to 10 sentences ahead of the end of this stitched batch
     prefetchAhead(lastSeg.pageIdx, lastSeg.sentIdx, voiceId);
 
     const playPromise = bgAudio.play();
@@ -1632,23 +2412,55 @@
     const page = pagesData[currentPageIndex];
     const voiceId = settings.neuralVoiceId;
 
-    // Fast path: stitch all consecutive already-prefetched sentences into one continuous WAV
-    const readyBatch = collectReadyPcmBatch(currentPageIndex, currentSentenceIndex, voiceId, 10);
+    // 1. Instant L1 RAM fast path: stitch all consecutive already-ready sentences
+    let readyBatch = collectReadyPcmBatch(currentPageIndex, currentSentenceIndex, voiceId, 10);
     if (readyBatch.length > 0) {
       const { wavBlob, segments } = buildStitchedWav(readyBatch, page);
       playNeuralBatch(wavBlob, segments, mySession, voiceId);
       return;
     }
 
+    // 2. Fast L2 IndexedDB path (~5-10ms): hydrate current page clips before showing any spinner!
+    await hydratePageAudioFromDb(currentPageIndex, voiceId);
+    if (mySession !== speakSessionId || !isPlaying || isPaused) return;
+    readyBatch = collectReadyPcmBatch(currentPageIndex, currentSentenceIndex, voiceId, 10);
+    if (readyBatch.length > 0) {
+      const { wavBlob, segments } = buildStitchedWav(readyBatch, page);
+      playNeuralBatch(wavBlob, segments, mySession, voiceId);
+      return;
+    }
+
+    // 3. Urgent synthesis path: preempt background queue and show live stage progress
     const text = page.sentences[currentSentenceIndex];
-    showStatus('Preparing offline AI voice…');
+    const initialMsg =
+      ttsWorkerWarmedVoiceId === voiceId ? 'Generating audio…' : 'Warming up AI voice…';
+    showStatus(initialMsg);
 
     try {
-      const pcmResult = await synthesizeNeuralSentencePcm(text, voiceId, true);
+      const pcmResult = await synthesizeNeuralSentencePcm(text, voiceId, {
+        priority: PRIORITY_URGENT,
+        allowDownload: true,
+        docId: activeDocId || 'sample',
+        onProgress: (prog) => {
+          if (mySession !== speakSessionId || !isPlaying || isPaused) return;
+          if (prog.stage === 'downloading' && typeof prog.pct === 'number') {
+            showStatus(`Downloading offline voice… ${prog.pct}%`);
+            updateVoiceDownloadUI(true, prog.pct, `Downloading voice… ${prog.pct}%`);
+          } else if (prog.detail) {
+            showStatus(prog.detail);
+          }
+        }
+      });
+
       if (mySession !== speakSessionId || !isPlaying || isPaused) {
         hideStatus();
+        updateVoiceDownloadUI(false);
         return;
       }
+
+      updateVoiceDownloadUI(false);
+      refreshNeuralVoiceStatus();
+
       if (pcmResult && pcmResult.rawBlob) {
         playNeuralBatch(
           pcmResult.rawBlob,
@@ -1878,6 +2690,9 @@
         }
       }
     }
+    if (settings.ttsEngine === 'neural') {
+      clearBackgroundSynthQueue(PRIORITY_PLAYHEAD);
+    }
     currentSentenceIndex = targetIdx;
     highlightActiveSentence(true);
     if (autoPlay || (isPlaying && !isPaused)) {
@@ -1890,6 +2705,7 @@
     if (idx < 0 || idx >= pagesData.length) return;
     const wasPlaying = isPlaying && !isPaused;
     stopSpeech();
+    clearBackgroundSynthQueue(PRIORITY_PLAYHEAD);
     currentPageIndex = idx;
     currentSentenceIndex = 0;
     renderCurrentPage();
@@ -2015,6 +2831,7 @@
     }
 
     stopSpeech();
+    resetPrecacheForDocumentChange();
     hideError();
     const safeDisplayName = (file.name || 'document.pdf').replace(/\.pdf$/i, '').slice(0, 120);
     showStatus(`Opening "${safeDisplayName}"…`);
@@ -2209,11 +3026,15 @@
     if (!ALLOWED_ENGINES.has(engine) || settings.ttsEngine === engine) return;
     const wasPlaying = isPlaying && !isPaused;
     stopSpeech();
+    cancelAutoPrecache();
+    cancelManualPrecache();
+    clearBackgroundSynthQueue(PRIORITY_PLAYHEAD, true);
     settings.ttsEngine = engine;
     applySettingsToUI();
     saveSettings();
     if (engine === 'neural') {
       refreshNeuralVoiceStatus();
+      scheduleNeuralWarmupAndPrecache(150);
     }
     if (wasPlaying) {
       if (engine === 'neural') unlockBgAudioElement();
@@ -2225,15 +3046,25 @@
 
   els.neuralVoiceSelect.addEventListener('change', () => {
     if (!ALLOWED_NEURAL_VOICES.has(els.neuralVoiceSelect.value)) return;
+    cancelAutoPrecache();
+    cancelManualPrecache();
+    clearBackgroundSynthQueue(PRIORITY_PLAYHEAD, true);
     settings.neuralVoiceId = els.neuralVoiceSelect.value;
     saveSettings();
     refreshNeuralVoiceStatus();
+    scheduleNeuralWarmupAndPrecache(150);
     if (isPlaying && !isPaused && settings.ttsEngine === 'neural') {
       speakCurrentSentence();
     }
   });
 
   els.downloadVoiceBtn.addEventListener('click', downloadSelectedNeuralVoice);
+  if (els.precachePagesBtn) {
+    els.precachePagesBtn.addEventListener('click', toggleManualMultiPagePrecache);
+  }
+  if (els.clearAudioCacheBtn) {
+    els.clearAudioCacheBtn.addEventListener('click', clearAllAudioCache);
+  }
 
   document.querySelectorAll('[data-theme-choice]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2347,6 +3178,7 @@
       return;
     }
     stopSpeech();
+    resetPrecacheForDocumentChange();
     hideError();
     const paras = text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
     const customTitle = els.pasteTitleInput ? els.pasteTitleInput.value.trim() : '';
@@ -2472,12 +3304,12 @@
     els.checkUpdateBtn.addEventListener('click', async () => {
       showToast('Updating to latest version…');
       try {
-        // Clear app-shell caches only (IndexedDB Library & OPFS offline voices stay intact)
+        // Clear app-shell caches only (vendor WASM cache, IndexedDB Library/audio cache & OPFS voices stay intact)
         if ('caches' in window) {
           const keys = await window.caches.keys();
           await Promise.all(
             keys
-              .filter((k) => k.startsWith('readaloud-pdf-'))
+              .filter((k) => k.startsWith('readaloud-pdf-') && !k.startsWith('readaloud-pdf-vendor-'))
               .map((k) => window.caches.delete(k))
           );
         }
@@ -2524,11 +3356,14 @@
   initMediaSessionHandlers();
   updateSavedDocUI();
   renderCurrentPage();
-  loadSettings().then(() => {
+  loadSettings().then(async () => {
     if (settings.ttsEngine === 'neural') {
       refreshNeuralVoiceStatus();
     }
-    initLibraryAndResume();
+    await initLibraryAndResume();
+    if (settings.ttsEngine === 'neural') {
+      scheduleNeuralWarmupAndPrecache(250);
+    }
   });
 
   if (window.pageVault && typeof window.pageVault.onRestore === 'function') {

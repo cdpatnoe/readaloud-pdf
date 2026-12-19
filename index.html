@@ -12,6 +12,8 @@
   <title>ReadAloud PDF — Dyslexia-Friendly Reader</title>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <link rel="stylesheet" href="./styles.css">
   <!-- TODO(security): Add Subresource Integrity (SRI) hash or vendor pdf.min.js/pdf.worker.min.js locally when deploying to production -->
   <script defer src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" crossorigin="anonymous"></script>
@@ -260,7 +262,7 @@
       <div class="modal-header">
         <div class="settings-title-row">
           <h2 id="settingsModalTitle" class="modal-title">Settings</h2>
-          <span id="appVersionLabel" class="badge">v2.1</span>
+          <span id="appVersionLabel" class="badge">v2.2</span>
           <button id="checkUpdateBtn" type="button" class="link-btn">Update</button>
         </div>
         <button id="closeSettingsModalBtn" type="button" class="btn btn-icon-only" aria-label="Close settings">
@@ -329,6 +331,23 @@
                 <div id="voiceDownloadBar" class="library-progress-fill"></div>
               </div>
               <span id="voiceDownloadLabel" class="muted-note">Downloading…</span>
+            </div>
+
+            <div class="audio-cache-card">
+              <div class="control-row">
+                <span class="control-label no-margin">Audio Pre-Cache</span>
+                <span id="audioCacheStatus" class="muted-note">Auto-caches as you read</span>
+              </div>
+              <div class="audio-cache-actions">
+                <button id="precachePagesBtn" type="button" class="btn">Pre-cache 5 pages</button>
+                <button id="clearAudioCacheBtn" type="button" class="link-btn">Clear cache</button>
+              </div>
+              <div id="audioPrecacheProgressWrap" class="download-progress-wrap hidden" role="status" aria-live="polite">
+                <div class="library-progress-track" aria-hidden="true">
+                  <div id="audioPrecacheBar" class="library-progress-fill"></div>
+                </div>
+                <span id="audioPrecacheLabel" class="muted-note">Caching pages…</span>
+              </div>
             </div>
           </div>
 
