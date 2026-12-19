@@ -7,7 +7,7 @@
     window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
   }
 
-  const APP_VERSION = 'v1.9';
+  const APP_VERSION = 'v2.0';
   const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50 MB client-side safety limit
   const SETTINGS_STORAGE_KEY = 'readaloud_pdf_settings_v1';
   const ACTIVE_DOC_STORAGE_KEY = 'readaloud_pdf_active_doc_v1';
@@ -127,8 +127,13 @@
     libraryBtn: document.getElementById('libraryBtn'),
     libraryCountBadge: document.getElementById('libraryCountBadge'),
     pasteTextBtn: document.getElementById('pasteTextBtn'),
-    comfortToggleBtn: document.getElementById('comfortToggleBtn'),
-    comfortPanel: document.getElementById('comfortPanel'),
+    settingsBtn: document.getElementById('settingsBtn'),
+    settingsModal: document.getElementById('settingsModal'),
+    closeSettingsModalBtn: document.getElementById('closeSettingsModalBtn'),
+    tabBtnVoice: document.getElementById('tabBtnVoice'),
+    tabBtnDisplay: document.getElementById('tabBtnDisplay'),
+    tabPanelVoice: document.getElementById('tabPanelVoice'),
+    tabPanelDisplay: document.getElementById('tabPanelDisplay'),
     fontSizeSlider: document.getElementById('fontSizeSlider'),
     fontSizeVal: document.getElementById('fontSizeVal'),
     fontSelect: document.getElementById('fontSelect'),
@@ -139,7 +144,7 @@
     savedDocInfo: document.getElementById('savedDocInfo'),
     appVersionLabel: document.getElementById('appVersionLabel'),
     checkUpdateBtn: document.getElementById('checkUpdateBtn'),
-    openLibraryFromComfortBtn: document.getElementById('openLibraryFromComfortBtn'),
+    openLibraryFromSettingsBtn: document.getElementById('openLibraryFromSettingsBtn'),
     readingRuler: document.getElementById('readingRuler'),
     rulerHandle: document.getElementById('rulerHandle'),
     dropOverlay: document.getElementById('dropOverlay'),
@@ -158,8 +163,7 @@
     nextPageBtn: document.getElementById('nextPageBtn'),
     pageJumpSelect: document.getElementById('pageJumpSelect'),
     progressBar: document.getElementById('progressBar'),
-    audioDrawer: document.getElementById('audioDrawer'),
-    audioDrawerBtn: document.getElementById('audioDrawerBtn'),
+    voiceSettingsPillBtn: document.getElementById('voiceSettingsPillBtn'),
     speedPillLabel: document.getElementById('speedPillLabel'),
     engineDeviceBtn: document.getElementById('engineDeviceBtn'),
     engineNeuralBtn: document.getElementById('engineNeuralBtn'),
@@ -2118,7 +2122,10 @@
 
   els.dismissErrorBtn.addEventListener('click', hideError);
   els.libraryBtn.addEventListener('click', openLibraryModal);
-  els.openLibraryFromComfortBtn.addEventListener('click', openLibraryModal);
+  els.openLibraryFromSettingsBtn.addEventListener('click', () => {
+    closeSettingsModal(false);
+    openLibraryModal();
+  });
   els.closeLibraryModalBtn.addEventListener('click', closeLibraryModal);
   els.libraryModal.addEventListener('click', (e) => {
     if (e.target === els.libraryModal) closeLibraryModal();
@@ -2160,20 +2167,42 @@
     if (file) handlePdfFile(file);
   });
 
-  // Comfort Panel Toggle
-  els.comfortToggleBtn.addEventListener('click', () => {
-    const isHidden = els.comfortPanel.classList.toggle('hidden');
-    els.comfortToggleBtn.setAttribute('aria-expanded', String(!isHidden));
-  });
+  // Unified Settings Sheet (Voice & Playback + Reading Comfort)
+  let settingsReturnFocusEl = els.settingsBtn;
 
-  // Bottom Audio Drawer Toggle
-  els.audioDrawerBtn.addEventListener('click', () => {
-    const isHidden = els.audioDrawer.classList.toggle('hidden');
-    els.audioDrawerBtn.setAttribute('aria-expanded', String(!isHidden));
-    if (!isHidden && settings.ttsEngine === 'neural') {
+  function selectSettingsTab(tabName) {
+    const isVoice = tabName !== 'display';
+    els.tabBtnVoice.setAttribute('aria-selected', String(isVoice));
+    els.tabBtnDisplay.setAttribute('aria-selected', String(!isVoice));
+    els.tabPanelVoice.classList.toggle('hidden', !isVoice);
+    els.tabPanelDisplay.classList.toggle('hidden', isVoice);
+    if (isVoice && settings.ttsEngine === 'neural') {
       refreshNeuralVoiceStatus();
     }
+  }
+
+  function openSettingsModal(initialTab, triggerEl) {
+    settingsReturnFocusEl = triggerEl || els.settingsBtn;
+    selectSettingsTab(initialTab);
+    els.settingsModal.classList.remove('hidden');
+    setTimeout(() => els.closeSettingsModalBtn.focus(), 50);
+  }
+
+  function closeSettingsModal(restoreFocus = true) {
+    els.settingsModal.classList.add('hidden');
+    if (restoreFocus && settingsReturnFocusEl && typeof settingsReturnFocusEl.focus === 'function') {
+      settingsReturnFocusEl.focus();
+    }
+  }
+
+  els.settingsBtn.addEventListener('click', () => openSettingsModal('display', els.settingsBtn));
+  els.voiceSettingsPillBtn.addEventListener('click', () => openSettingsModal('voice', els.voiceSettingsPillBtn));
+  els.closeSettingsModalBtn.addEventListener('click', () => closeSettingsModal(true));
+  els.settingsModal.addEventListener('click', (e) => {
+    if (e.target === els.settingsModal) closeSettingsModal(true);
   });
+  els.tabBtnVoice.addEventListener('click', () => selectSettingsTab('voice'));
+  els.tabBtnDisplay.addEventListener('click', () => selectSettingsTab('display'));
 
   // Voice Engine Mode Switch (Device vs Offline AI)
   function switchTtsEngine(engine) {
@@ -2348,6 +2377,10 @@
     }
     if (!els.libraryModal.classList.contains('hidden')) {
       if (e.key === 'Escape') closeLibraryModal();
+      return;
+    }
+    if (!els.settingsModal.classList.contains('hidden')) {
+      if (e.key === 'Escape') closeSettingsModal(true);
       return;
     }
 

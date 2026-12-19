@@ -87,80 +87,15 @@
           <span class="btn-label-sm">Paste</span>
         </button>
 
-        <button id="comfortToggleBtn" type="button" class="btn btn-icon-only has-label-sm" aria-expanded="false" aria-controls="comfortPanel" aria-label="Reading comfort settings">
+        <button id="settingsBtn" type="button" class="btn btn-icon-only has-label-sm" aria-haspopup="dialog" aria-controls="settingsModal" aria-label="Settings">
           <svg class="icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"/>
+            <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/>
+            <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>
           </svg>
-          <span class="btn-label-sm">Comfort</span>
+          <span class="btn-label-sm">Settings</span>
         </button>
       </div>
     </div>
-
-    <!-- Collapsible Reading Comfort Panel -->
-    <section id="comfortPanel" class="comfort-panel hidden" aria-label="Reading comfort settings">
-      <div class="comfort-grid">
-        <div>
-          <p class="control-label">Background Tint</p>
-          <div class="theme-chips" role="group" aria-label="Background tint">
-            <button type="button" data-theme-choice="cream" title="Warm Cream" aria-label="Warm Cream background" class="theme-chip"></button>
-            <button type="button" data-theme-choice="yellow" title="Soft Yellow" aria-label="Soft Yellow background" class="theme-chip"></button>
-            <button type="button" data-theme-choice="mint" title="Cool Mint" aria-label="Cool Mint background" class="theme-chip"></button>
-            <button type="button" data-theme-choice="light" title="Crisp Light" aria-label="Crisp Light background" class="theme-chip"></button>
-            <button type="button" data-theme-choice="dark" title="Low-Glare Dark" aria-label="Low-Glare Dark background" class="theme-chip"></button>
-          </div>
-        </div>
-
-        <div>
-          <div class="control-row">
-            <label for="fontSizeSlider" class="control-label">Text Size</label>
-            <span id="fontSizeVal" class="muted-note font-bold">20px</span>
-          </div>
-          <input id="fontSizeSlider" type="range" min="15" max="32" step="1" value="20" class="range-input">
-        </div>
-
-        <div>
-          <label for="fontSelect" class="control-label">Font Style</label>
-          <select id="fontSelect" class="select-input">
-            <option value="system">Clean Sans (Roboto / System)</option>
-            <option value="verdana">Verdana (Wide Sans)</option>
-            <option value="arial">Arial / Helvetica</option>
-            <option value="mono">Monospace</option>
-          </select>
-        </div>
-
-        <div class="toggle-stack">
-          <div class="control-row">
-            <label for="spacingSelect" class="control-label no-margin">Spacing</label>
-            <select id="spacingSelect" class="select-input select-auto">
-              <option value="standard">Standard</option>
-              <option value="relaxed" selected>Relaxed</option>
-              <option value="wide">Extra Wide</option>
-            </select>
-          </div>
-          <label class="checkbox-row">
-            <span class="control-label no-margin">Reading Ruler</span>
-            <input id="rulerToggle" type="checkbox">
-          </label>
-          <label class="checkbox-row">
-            <span class="control-label no-margin">Auto-next page</span>
-            <input id="autoNextToggle" type="checkbox" checked>
-          </label>
-          <label class="checkbox-row">
-            <span class="control-label no-margin">Keep screen awake</span>
-            <input id="wakeLockToggle" type="checkbox" checked>
-          </label>
-        </div>
-      </div>
-
-      <div class="comfort-footer">
-        <p id="savedDocInfo" class="muted-note">Documents &amp; progress save privately in your on-device Library.</p>
-        <div class="control-row">
-          <span id="appVersionLabel" class="muted-note">v1.9</span>
-          <button id="checkUpdateBtn" type="button" class="link-btn">Update</button>
-          <button id="openLibraryFromComfortBtn" type="button" class="link-btn">Manage Library</button>
-        </div>
-      </div>
-    </section>
   </header>
 
   <!-- Main Content -->
@@ -222,91 +157,16 @@
     </p>
   </main>
 
-  <!-- Fixed Bottom Audio Bar (Compact on mobile with expandable Speed & Voice drawer) -->
+  <!-- Fixed Bottom Audio Bar -->
   <footer class="bottom-bar" aria-label="Audio playback controls">
     <div class="progress-track" aria-hidden="true">
       <div id="progressBar" class="progress-fill"></div>
     </div>
 
-    <!-- Expandable Audio Settings Drawer (Engine, Voice & Speed) -->
-    <div id="audioDrawer" class="audio-drawer hidden">
-      <div class="audio-drawer-inner">
-        <div>
-          <p class="control-label">Voice Engine</p>
-          <div class="segmented-control" role="group" aria-label="Voice engine mode">
-            <button id="engineDeviceBtn" type="button" data-engine-choice="device" class="segmented-btn" aria-pressed="true">Device (Screen On)</button>
-            <button id="engineNeuralBtn" type="button" data-engine-choice="neural" class="segmented-btn" aria-pressed="false">Offline AI (Screen Off)</button>
-          </div>
-          <p id="engineHint" class="muted-note engine-hint">Uses your phone's built-in voice. Switch to Offline AI to keep reading with the screen locked.</p>
-        </div>
-
-        <div id="deviceVoiceSection">
-          <label for="voiceSelect" class="control-label">Device Voice</label>
-          <select id="voiceSelect" class="select-input">
-            <option value="">Loading device voices…</option>
-          </select>
-        </div>
-
-        <div id="neuralVoiceSection" class="hidden">
-          <div class="control-row">
-            <label for="neuralVoiceSelect" class="control-label no-margin">Offline AI Voice (Background)</label>
-            <span id="neuralVoiceStatus" class="muted-note">Downloads once (~20–60 MB)</span>
-          </div>
-          <div class="neural-voice-row">
-            <select id="neuralVoiceSelect" class="select-input">
-              <optgroup label="Indian English (en_IN)">
-                <option value="en_IN-spicor-medium">SPICOR Indian English</option>
-              </optgroup>
-              <optgroup label="UK, Scottish &amp; Irish English">
-                <option value="en_GB-cori-medium">Cori (British Female)</option>
-                <option value="en_GB-southern_english_female-low">Southern English Female (UK · Fast)</option>
-                <option value="en_GB-northern_english_male-medium">Northern English Male (UK)</option>
-                <option value="en_GB-alba-medium">Alba (Scottish Female)</option>
-                <option value="en_GB-alan-low">Alan (Scottish Male · Fast)</option>
-                <option value="en_GB-jenny_dioco-medium">Jenny (Irish Female)</option>
-              </optgroup>
-              <optgroup label="US English">
-                <option value="en_US-ryan-low">Ryan (US Male · Fast ~18 MB)</option>
-                <option value="en_US-lessac-medium">Lessac (US Female · Natural)</option>
-                <option value="en_US-hfc_female-medium">HFC Female (US · Warm)</option>
-                <option value="en_US-hfc_male-medium">HFC Male (US)</option>
-                <option value="en_US-amy-low">Amy (US Female · Fast)</option>
-                <option value="en_US-kusal-medium">Kusal (US/South Asian Male)</option>
-              </optgroup>
-            </select>
-            <button id="downloadVoiceBtn" type="button" class="btn">Download</button>
-          </div>
-          <div id="voiceDownloadProgressWrap" class="download-progress-wrap hidden" role="status" aria-live="polite">
-            <div class="library-progress-track" aria-hidden="true">
-              <div id="voiceDownloadBar" class="library-progress-fill"></div>
-            </div>
-            <span id="voiceDownloadLabel" class="muted-note">Downloading…</span>
-          </div>
-        </div>
-
-        <div>
-          <div class="speed-row">
-            <label for="speedSlider" class="control-label no-margin">Speed</label>
-            <button id="slowerBtn" type="button" aria-label="Slow down" class="speed-step-btn">−</button>
-            <input id="speedSlider" type="range" min="0.5" max="2.0" step="0.05" value="1.0" class="range-input" aria-label="Reading speed">
-            <button id="fasterBtn" type="button" aria-label="Speed up" class="speed-step-btn">+</button>
-            <span id="speedValue" class="speed-value">1.0×</span>
-          </div>
-          <div class="preset-row preset-row-spaced">
-            <button type="button" data-speed-preset="0.75" class="preset-btn">0.75×</button>
-            <button type="button" data-speed-preset="1.0" class="preset-btn">1.0×</button>
-            <button type="button" data-speed-preset="1.25" class="preset-btn">1.25×</button>
-            <button type="button" data-speed-preset="1.5" class="preset-btn">1.5×</button>
-            <button type="button" data-speed-preset="1.75" class="preset-btn">1.75×</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
     <!-- Compact Main Playback Row -->
     <div class="player-controls">
       <div class="player-side">
-        <button id="audioDrawerBtn" type="button" class="drawer-pill" aria-expanded="false" aria-controls="audioDrawer" aria-label="Voice and speed settings">
+        <button id="voiceSettingsPillBtn" type="button" class="drawer-pill" aria-haspopup="dialog" aria-controls="settingsModal" aria-label="Voice and speed settings">
           <svg class="icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
             <path stroke-linecap="round" stroke-linejoin="round" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z"/>
           </svg>
@@ -390,6 +250,172 @@
       <div class="library-footer">
         <button id="openSampleGuideBtn" type="button" class="link-btn">Open Sample Guide</button>
         <button id="libraryOpenPdfBtn" type="button" class="btn btn-primary">Add PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Unified Settings Bottom Sheet / Modal -->
+  <div id="settingsModal" class="modal-backdrop modal-sheet-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal-card modal-card-sheet">
+      <div class="modal-header">
+        <div class="settings-title-row">
+          <h2 id="settingsModalTitle" class="modal-title">Settings</h2>
+          <span id="appVersionLabel" class="badge">v2.0</span>
+          <button id="checkUpdateBtn" type="button" class="link-btn">Update</button>
+        </div>
+        <button id="closeSettingsModalBtn" type="button" class="btn btn-icon-only" aria-label="Close settings">
+          <svg class="icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Settings Tabs -->
+      <div class="segmented-control settings-tabs" role="tablist" aria-label="Settings categories">
+        <button id="tabBtnVoice" type="button" role="tab" aria-selected="true" aria-controls="tabPanelVoice" data-settings-tab="voice" class="segmented-btn">Voice &amp; Playback</button>
+        <button id="tabBtnDisplay" type="button" role="tab" aria-selected="false" aria-controls="tabPanelDisplay" data-settings-tab="display" class="segmented-btn">Reading Comfort</button>
+      </div>
+
+      <div class="settings-body">
+        <!-- Tab 1: Voice & Playback -->
+        <section id="tabPanelVoice" role="tabpanel" aria-labelledby="tabBtnVoice" class="settings-section">
+          <div>
+            <p class="control-label">Voice Engine</p>
+            <div class="segmented-control" role="group" aria-label="Voice engine mode">
+              <button id="engineDeviceBtn" type="button" data-engine-choice="device" class="segmented-btn" aria-pressed="true">Device (Screen On)</button>
+              <button id="engineNeuralBtn" type="button" data-engine-choice="neural" class="segmented-btn" aria-pressed="false">Offline AI (Screen Off)</button>
+            </div>
+            <p id="engineHint" class="muted-note engine-hint">Uses your phone's built-in voice. Switch to Offline AI to keep reading with the screen locked.</p>
+          </div>
+
+          <div id="deviceVoiceSection">
+            <label for="voiceSelect" class="control-label">Device Voice</label>
+            <select id="voiceSelect" class="select-input">
+              <option value="">Loading device voices…</option>
+            </select>
+          </div>
+
+          <div id="neuralVoiceSection" class="hidden">
+            <div class="control-row">
+              <label for="neuralVoiceSelect" class="control-label no-margin">Offline AI Voice (Background)</label>
+              <span id="neuralVoiceStatus" class="muted-note">Downloads once (~20–60 MB)</span>
+            </div>
+            <div class="neural-voice-row">
+              <select id="neuralVoiceSelect" class="select-input">
+                <optgroup label="Indian English (en_IN)">
+                  <option value="en_IN-spicor-medium">SPICOR Indian English</option>
+                </optgroup>
+                <optgroup label="UK, Scottish &amp; Irish English">
+                  <option value="en_GB-cori-medium">Cori (British Female)</option>
+                  <option value="en_GB-southern_english_female-low">Southern English Female (UK · Fast)</option>
+                  <option value="en_GB-northern_english_male-medium">Northern English Male (UK)</option>
+                  <option value="en_GB-alba-medium">Alba (Scottish Female)</option>
+                  <option value="en_GB-alan-low">Alan (Scottish Male · Fast)</option>
+                  <option value="en_GB-jenny_dioco-medium">Jenny (Irish Female)</option>
+                </optgroup>
+                <optgroup label="US English">
+                  <option value="en_US-ryan-low">Ryan (US Male · Fast ~18 MB)</option>
+                  <option value="en_US-lessac-medium">Lessac (US Female · Natural)</option>
+                  <option value="en_US-hfc_female-medium">HFC Female (US · Warm)</option>
+                  <option value="en_US-hfc_male-medium">HFC Male (US)</option>
+                  <option value="en_US-amy-low">Amy (US Female · Fast)</option>
+                  <option value="en_US-kusal-medium">Kusal (US/South Asian Male)</option>
+                </optgroup>
+              </select>
+              <button id="downloadVoiceBtn" type="button" class="btn">Download</button>
+            </div>
+            <div id="voiceDownloadProgressWrap" class="download-progress-wrap hidden" role="status" aria-live="polite">
+              <div class="library-progress-track" aria-hidden="true">
+                <div id="voiceDownloadBar" class="library-progress-fill"></div>
+              </div>
+              <span id="voiceDownloadLabel" class="muted-note">Downloading…</span>
+            </div>
+          </div>
+
+          <div>
+            <div class="speed-row">
+              <label for="speedSlider" class="control-label no-margin">Speed</label>
+              <button id="slowerBtn" type="button" aria-label="Slow down" class="speed-step-btn">−</button>
+              <input id="speedSlider" type="range" min="0.5" max="2.0" step="0.05" value="1.0" class="range-input" aria-label="Reading speed">
+              <button id="fasterBtn" type="button" aria-label="Speed up" class="speed-step-btn">+</button>
+              <span id="speedValue" class="speed-value">1.0×</span>
+            </div>
+            <div class="preset-row preset-row-spaced">
+              <button type="button" data-speed-preset="0.75" class="preset-btn">0.75×</button>
+              <button type="button" data-speed-preset="1.0" class="preset-btn">1.0×</button>
+              <button type="button" data-speed-preset="1.25" class="preset-btn">1.25×</button>
+              <button type="button" data-speed-preset="1.5" class="preset-btn">1.5×</button>
+              <button type="button" data-speed-preset="1.75" class="preset-btn">1.75×</button>
+            </div>
+          </div>
+
+          <div class="settings-divider"></div>
+
+          <div class="toggle-stack">
+            <label class="checkbox-row">
+              <span class="control-label no-margin">Auto-next page</span>
+              <input id="autoNextToggle" type="checkbox" checked>
+            </label>
+            <label class="checkbox-row">
+              <span class="control-label no-margin">Keep screen awake</span>
+              <input id="wakeLockToggle" type="checkbox" checked>
+            </label>
+          </div>
+        </section>
+
+        <!-- Tab 2: Reading Comfort -->
+        <section id="tabPanelDisplay" role="tabpanel" aria-labelledby="tabBtnDisplay" class="settings-section hidden">
+          <div>
+            <p class="control-label">Background Tint</p>
+            <div class="theme-chips" role="group" aria-label="Background tint">
+              <button type="button" data-theme-choice="cream" title="Warm Cream" aria-label="Warm Cream background" class="theme-chip"></button>
+              <button type="button" data-theme-choice="yellow" title="Soft Yellow" aria-label="Soft Yellow background" class="theme-chip"></button>
+              <button type="button" data-theme-choice="mint" title="Cool Mint" aria-label="Cool Mint background" class="theme-chip"></button>
+              <button type="button" data-theme-choice="light" title="Crisp Light" aria-label="Crisp Light background" class="theme-chip"></button>
+              <button type="button" data-theme-choice="dark" title="Low-Glare Dark" aria-label="Low-Glare Dark background" class="theme-chip"></button>
+            </div>
+          </div>
+
+          <div>
+            <div class="control-row">
+              <label for="fontSizeSlider" class="control-label">Text Size</label>
+              <span id="fontSizeVal" class="muted-note font-bold">20px</span>
+            </div>
+            <input id="fontSizeSlider" type="range" min="15" max="32" step="1" value="20" class="range-input">
+          </div>
+
+          <div>
+            <label for="fontSelect" class="control-label">Font Style</label>
+            <select id="fontSelect" class="select-input">
+              <option value="system">Clean Sans (Roboto / System)</option>
+              <option value="verdana">Verdana (Wide Sans)</option>
+              <option value="arial">Arial / Helvetica</option>
+              <option value="mono">Monospace</option>
+            </select>
+          </div>
+
+          <div class="toggle-stack">
+            <div class="control-row">
+              <label for="spacingSelect" class="control-label no-margin">Spacing</label>
+              <select id="spacingSelect" class="select-input select-auto">
+                <option value="standard">Standard</option>
+                <option value="relaxed" selected>Relaxed</option>
+                <option value="wide">Extra Wide</option>
+              </select>
+            </div>
+            <label class="checkbox-row">
+              <span class="control-label no-margin">Reading Ruler</span>
+              <input id="rulerToggle" type="checkbox">
+            </label>
+          </div>
+
+          <div class="settings-divider"></div>
+
+          <div class="control-row">
+            <p id="savedDocInfo" class="muted-note">Documents &amp; progress save privately in your on-device Library.</p>
+            <button id="openLibraryFromSettingsBtn" type="button" class="link-btn">Manage Library</button>
+          </div>
+        </section>
       </div>
     </div>
   </div>

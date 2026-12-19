@@ -1205,7 +1205,8 @@ body.ruler-on .reading-ruler-bar {
   transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.segmented-btn[aria-pressed="true"] {
+.segmented-btn[aria-pressed="true"],
+.segmented-btn[aria-selected="true"] {
   background-color: var(--accent);
   color: var(--accent-contrast);
 }
@@ -1231,6 +1232,63 @@ body.ruler-on .reading-ruler-bar {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+/* Unified Settings Bottom Sheet */
+.modal-sheet-backdrop {
+  align-items: flex-end;
+  padding: 0;
+}
+
+@media (min-width: 600px) {
+  .modal-sheet-backdrop {
+    align-items: center;
+    padding: 16px;
+  }
+}
+
+.modal-card-sheet {
+  max-width: 540px;
+  max-height: 85dvh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 20px 20px 0 0;
+  padding: 16px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 600px) {
+  .modal-card-sheet {
+    border-radius: var(--radius-lg);
+    padding: 18px;
+  }
+}
+
+.settings-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-tabs {
+  margin-bottom: 14px;
+}
+
+.settings-body {
+  flex: 1;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.settings-divider {
+  height: 1px;
+  background-color: var(--border-color);
+  margin: 2px 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
